@@ -1,4 +1,4 @@
-from hoshiko import DurableObject, Request, Response
+from hoshiko import Kura, Request, Response
 
 
 async def fetch(request: Request, env) -> Response:
@@ -10,7 +10,7 @@ async def fetch(request: Request, env) -> Response:
     return await counter.fetch(request)
 
 
-class Counter(DurableObject):
+class Counter(Kura):
     def fetch(self, request: Request) -> Response:
         if request.method != "POST":
             return Response.text("Use POST", status=405)

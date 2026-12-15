@@ -71,7 +71,7 @@ class Worker:
         elif not inspect.iscoroutinefunction(entry):
             raise TypeError(
                 f"{manifest['entrypoint']} must be an async function fetch(request, env); "
-                f"set interface = \"asgi\" in worker.toml for an ASGI application"
+                f"set interface = \"asgi\" in hoshi.toml for an ASGI application"
             )
         self.entry = entry
         module = entrypoint_module = manifest["entrypoint"].split(":", 1)[0]
@@ -92,7 +92,7 @@ class Worker:
             return import_target(target)
         fn = getattr(sys.modules[module], default, None)
         if fn is None or not callable(fn):
-            raise TypeError(f"{what} needs a {default}() handler in {module} (or set the handler in worker.toml)")
+            raise TypeError(f"{what} needs a {default}() handler in {module} (or set the handler in hoshi.toml)")
         return fn
 
     # ------------------------------------------------------------ transport

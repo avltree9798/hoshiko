@@ -39,7 +39,8 @@ def test_failed_lifespan_fails_activation(servers, tmp_path):
     data = tmp_path / "data"
     good = copy_app("asgi", tmp_path / "good")
     broken = copy_app("asgi_broken", tmp_path / "broken")
-    (broken / "worker.toml").write_text((good / "worker.toml").read_text())
+    # Same app name (the legacy worker.toml of "good"), broken code.
+    (broken / "hoshi.toml").write_text((good / "worker.toml").read_text())
     s = servers(["serve", "--data-dir", str(data)]).start()
     assert run_cli("deploy", str(good), "--data-dir", str(data), "--no-index").returncode == 0
     r = run_cli("deploy", str(broken), "--data-dir", str(data), "--no-index")

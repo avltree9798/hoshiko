@@ -1,4 +1,11 @@
-"""worker.toml parsing and validation."""
+"""hoshi.toml parsing and validation.
+
+Hoshiko's own vocabulary is canonical: a project ("hoshi") is described by ``hoshi.toml`` with
+``[kura.NAME]`` stateful objects, ``[[stores]]``, ``[[buckets]]`` and ``[[links]]``. The earlier
+Workers-style spellings (``worker.toml``, ``[durable_objects]``, ``[[kv_namespaces]]``,
+``[[r2_buckets]]``, ``[[services]]``) are still accepted. Internally (and in the wire format kept in
+deployment records) the original key names are used, so existing data directories keep working.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +16,59 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-MANIFEST_NAME = "worker.toml"
+MANIFEST_NAME = "hoshi.toml"
+LEGACY_MANIFEST_NAME = "worker.toml"
+
+# New section name -> internal (legacy) name, and renamed keys inside list sections.
+_SECTION_ALIASES = {"kura": "durable_objects", "stores": "kv_namespaces", "buckets": "r2_buckets",
+                    "links": "services"}
+_KEY_ALIASES = {"buckets": ("bucket", "bucket_name"), "links": ("hoshi", "service")}
+# Internal wording -> the canonical wording, for error messages.
+_MESSAGE_WORDS = [("durable_objects", "kura"), ("kv_namespaces", "stores"), ("r2_buckets", "buckets"),
+                  ("bucket_name", "bucket"), ("[[services]]", "[[links]]"), ("services.", "links."),
+                  (".service must", ".hoshi must"), ("an object and a database", "a kura and a database")]
+
+
+def manifest_path(project_dir: Path) -> Path:
+    """``hoshi.toml``, or the legacy ``worker.toml`` when only that exists."""
+    project_dir = Path(project_dir)
+    path = project_dir / MANIFEST_NAME
+    legacy = project_dir / LEGACY_MANIFEST_NAME
+    if not path.exists() and legacy.exists():
+        return legacy
+    return path
+
+
+def _canonical(data: dict, source: str) -> dict:
+    """Map Hoshiko's section names onto the internal ones; reject a section given both ways."""
+    data = dict(data)
+    for new, old in _SECTION_ALIASES.items():
+        if new not in data:
+            continue
+        if old in data:
+            raise ManifestError(f"{source}: use either [{new}] or [{old}], not both")
+        value = data.pop(new)
+        renamed = _KEY_ALIASES.get(new)
+        if renamed is not None:
+            value = _rename_key(value, *renamed, source=source, section=new)
+        data[old] = value
+    return data
+
+
+def _rename_key(value, new_key: str, old_key: str, *, source: str, section: str):
+    def fix(spec):
+        if isinstance(spec, dict) and new_key in spec:
+            if old_key in spec:
+                raise ManifestError(f"{source}: [{section}] use either {new_key!r} or {old_key!r}, not both")
+            spec = dict(spec)
+            spec[old_key] = spec.pop(new_key)
+        return spec
+
+    if isinstance(value, list):
+        return [fix(v) for v in value]
+    if isinstance(value, dict):
+        return {k: fix(v) for k, v in value.items()}
+    return value
 SUPPORTED_PYTHON = "3.13"
 
 _APP_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
@@ -112,12 +171,12 @@ class Manifest:
 
 
 def load_manifest(project_dir: Path) -> Manifest:
-    path = Path(project_dir) / MANIFEST_NAME
+    path = manifest_path(project_dir)
     try:
         with open(path, "rb") as fh:
             data = tomllib.load(fh)
     except FileNotFoundError:
-        raise ManifestError(f"{path}: not found") from None
+        raise ManifestError(f"{path}: not found (a Hoshiko project needs a {MANIFEST_NAME})") from None
     except tomllib.TOMLDecodeError as exc:
         raise ManifestError(f"{path}: {exc}") from None
     return _validate(data, source=str(path))
@@ -130,11 +189,22 @@ def _target(value, what: str, source: str) -> str:
 
 
 def _validate(data: dict, *, source: str) -> Manifest:
+    try:
+        return _validate_internal(_canonical(data, source), source=source)
+    except ManifestError as exc:
+        message = str(exc)
+        for internal, canonical in _MESSAGE_WORDS:
+            message = message.replace(internal, canonical)
+        raise ManifestError(message) from None
+
+
+def _validate_internal(data: dict, *, source: str) -> Manifest:
     known = {"name", "entrypoint", "python", "interface", "vars", "durable_objects", "databases", "routes",
              "triggers", "kv_namespaces", "r2_buckets", "queues", "services"}
     unknown = set(data) - known
     if unknown:
-        raise ManifestError(f"{source}: unknown keys {sorted(unknown)}")
+        names = {old: new for new, old in _SECTION_ALIASES.items()}
+        raise ManifestError(f"{source}: unknown keys {sorted(names.get(k, k) for k in unknown)}")
 
     name = data.get("name")
     if not isinstance(name, str) or not _APP_NAME.match(name):

@@ -3,10 +3,10 @@
 Routes
   GET  /                         site name and note count
   POST /notes                    {"title", "body"} -> stored in D1, indexed through a queue
-  GET  /notes/<id>               a note, cached in KV for 60 s
-  PUT  /notes/<id>/attachment    upload a file to R2
+  GET  /notes/<id>               a note, cached in the CACHE store for 60 s
+  PUT  /notes/<id>/attachment    upload a file to the ATTACHMENTS bucket
   GET  /notes/<id>/attachment    download it
-  POST /notes/<id>/remind        {"in_seconds"} -> a Durable Object alarm fires later
+  POST /notes/<id>/remind        {"in_seconds"} -> a kura alarm fires later
   GET  /events                   server-sent events: a clock that ticks three times (streaming)
   GET  /live                     WebSocket: echoes messages back in upper case
   GET  /admin/stats              needs the ADMIN_TOKEN secret as a bearer token
@@ -18,7 +18,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import hoshiko
-from hoshiko import DurableObject, Request, Response
+from hoshiko import Kura, Request, Response
 
 
 async def fetch(request: Request, env) -> Response:
@@ -59,7 +59,7 @@ async def fetch(request: Request, env) -> Response:
         return Response(obj.bytes(), headers=headers)
 
     if len(parts) == 3 and parts[0] == "notes" and parts[2] == "remind":
-        # Each note's reminder is its own Durable Object, addressed by name.
+        # Each note's reminder is its own kura, addressed by name.
         return await env.REMINDERS.get_by_name(parts[1]).fetch(request)
 
     if parts == ["events"]:
@@ -116,7 +116,7 @@ async def queue(batch, env, ctx):
 
 
 async def scheduled(event, env, ctx):
-    """Runs on the cron in worker.toml: records how many notes exist today."""
+    """Runs on the cron in hoshi.toml: records how many notes exist today."""
     day = event.scheduled_at.date().isoformat()
     row = await env.DB.prepare("SELECT count(*) AS n FROM notes").first()
     await env.DB.prepare(
@@ -124,7 +124,7 @@ async def scheduled(event, env, ctx):
     ).bind(day, row["n"]).run()
 
 
-class Reminder(DurableObject):
+class Reminder(Kura):
     """One reminder per note. The alarm survives restarts and redeploys."""
 
     def fetch(self, request: Request) -> Response:

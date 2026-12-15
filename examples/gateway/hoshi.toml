@@ -1,10 +1,10 @@
-# A front door that calls the notes app through a service binding.
+# A front door that calls the notes app through a link.
 # Serve both on one port:  hoshiko dev examples/gateway examples/notes
 name = "gateway"
 entrypoint = "app:fetch"
 python = "3.13"
 routes = ["*"]   # every host that no other app claims
 
-[[services]]
+[[links]]
 binding = "NOTES"
-service = "notes"
+hoshi = "notes"

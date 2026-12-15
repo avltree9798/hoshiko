@@ -1,4 +1,4 @@
-"""Hoshiko event handlers (see [triggers] and [[queues.consumers]] in worker.toml).
+"""Hoshiko event handlers (see [triggers] and [[queues.consumers]] in hoshi.toml).
 
 They run in the same worker processes as the Kitsune application, so Pyloquent models
 work here exactly as they do in controllers.
@@ -22,6 +22,6 @@ async def on_book_read(batch, env, ctx):
 
 
 async def nightly(event, env, ctx):
-    """Runs on the cron schedule: caches the most-read books in KV for the home page."""
+    """Runs on the cron schedule: caches the most-read books in the CACHE store for the home page."""
     top = await Book.order_by("reads", "desc").limit(3).get()
     await env.CACHE.put("top-books", json.dumps([b.title for b in top]))

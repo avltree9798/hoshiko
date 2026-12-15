@@ -223,7 +223,7 @@ class Executor:
         for binding, spec in self.cfg["manifest"]["durable_objects"].items():
             cls = import_target(spec["class"])
             if not (isinstance(cls, type) and issubclass(cls, DurableObject)):
-                raise TypeError(f"{spec['class']} is not a hoshiko.DurableObject subclass")
+                raise TypeError(f"{spec['class']} is not a hoshiko.Kura subclass")
             self.classes[binding] = cls
 
     # ------------------------------------------------------------ main loop
@@ -373,7 +373,7 @@ class Executor:
                 # loop; the object still handles one invocation at a time.
                 response = self.loop.run_until_complete(response)
             if not isinstance(response, Response):
-                raise TypeError(f"DurableObject.fetch must return a hoshiko.Response, not {type(response).__name__}")
+                raise TypeError(f"Kura.fetch must return a hoshiko.Response, not {type(response).__name__}")
             if len(response.body) > self.limits.max_response_body:
                 raise ValueError(
                     f"response body is {len(response.body)} bytes; the limit is {self.limits.max_response_body}"

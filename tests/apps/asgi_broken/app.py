@@ -1,4 +1,4 @@
-from hoshiko import DurableObject
+from hoshiko import Kura
 
 
 async def app(scope, receive, send):
@@ -7,5 +7,5 @@ async def app(scope, receive, send):
         await send({"type": "lifespan.startup.failed", "message": "database unreachable"})
 
 
-class Counter(DurableObject):
+class Counter(Kura):
     pass

@@ -1,16 +1,33 @@
 # Hoshiko (星子)
 
-Hoshiko runs HTTP applications in warm, native CPython 3.13 processes on a single host. An application
-addresses a **Durable Object** by name, sends it a request, and the object keeps its state in its own
-SQLite database. Only one handler runs at a time for a given object, and acknowledged writes survive
-eviction, upgrades and restarts. HTTP workers can also share named SQLite databases (D1-style).
+Hoshiko (星子, "star child") runs Python applications, each one a **hoshi** (星, star), in warm, native
+CPython 3.13 processes on a single host. A hoshi addresses a **kura** (蔵, storehouse) by name, sends it a
+request, and the kura keeps its state in its own SQLite database. Only one handler runs at a time for a
+given kura, and acknowledged writes survive eviction, upgrades and restarts. A hoshi can also share named
+SQLite databases, keep values in **stores** and files in **buckets**, use **queues** and cron
+**triggers**, and call other hoshi through **links**.
 
-It follows the Cloudflare Workers model (a `fetch` entry point, an `env` of bindings, Durable Objects, a
-D1-compatible database API and `[vars]`) on ordinary CPython, so any wheel works. Applications are written
+The programming model will feel familiar if you know serverless edge platforms (a `fetch` entry point, an
+`env` of bindings, a prepared-statement database API compatible with D1), but it runs on ordinary
+CPython, so any wheel works. Applications are written
 with [Kitsune](https://github.com/avltree9798/kitsune), the default framework, and its ORM
 [Pyloquent](https://github.com/avltree9798/pyloquent), or as a bare `fetch` handler or any ASGI app.
 
-The full v1 specification is in [docs/SPEC.md](docs/SPEC.md).
+| Hoshiko | Meaning | Configured with |
+|---|---|---|
+| hoshi | an application (a project with a `hoshi.toml`) | `hoshi.toml` |
+| kura | a named, stateful object with its own SQLite database | `[kura.NAME]`, `class Counter(hoshiko.Kura)` |
+| database | a SQLite database shared by a hoshi's workers | `[databases.NAME]` |
+| store | a key-value store | `[[stores]]` (`hoshiko.Store`) |
+| bucket | file (object) storage | `[[buckets]]` (`hoshiko.Bucket`) |
+| queue | a durable message queue | `[[queues.producers]]`, `[[queues.consumers]]` |
+| trigger | a cron schedule | `[triggers]` |
+| link | a call to another hoshi on the same host | `[[links]]` (`hoshiko.Link`) |
+
+Projects written with the earlier Workers-style names (`worker.toml`, `[durable_objects]`,
+`DurableObject`, `[[kv_namespaces]]`, `[[r2_buckets]]`, `[[services]]`) keep working unchanged.
+
+The full v1 specification is in [docs/SPEC.md](docs/SPEC.md) (written with the earlier names).
 
 ## Installation
 
@@ -51,7 +68,7 @@ Stop and start `hoshiko dev` again and the next call returns `{"value":3}`. Stat
 
 ## Writing an application
 
-A project has a `worker.toml`, Python source and a hash-locked `requirements.lock` (it can be empty).
+A project has a `hoshi.toml`, Python source and a hash-locked `requirements.lock` (it can be empty).
 
 ```toml
 name = "counter-service"
@@ -62,7 +79,7 @@ python = "3.13"
 [vars]                     # plain-text environment values, read as env.GREETING
 GREETING = "hello"
 
-[durable_objects.counters]
+[kura.counters]
 class = "app:Counter"
 namespace_id = "counters-v1"
 
@@ -72,13 +89,13 @@ migrations = "migrations/catalogue"
 ```
 
 ```python
-from hoshiko import DurableObject, Request, Response
+from hoshiko import Kura, Request, Response
 
 async def fetch(request: Request, env) -> Response:
     row = await env.catalogue.prepare("SELECT title FROM products WHERE sku = ?").bind("a1").first()
     return await env.counters.get_by_name("blue").fetch(request)
 
-class Counter(DurableObject):
+class Counter(Kura):
     def fetch(self, request: Request) -> Response:          # synchronous
         value = self.ctx.sql.execute("SELECT 1").fetchone()[0]
         return Response.json({"value": value})
@@ -94,7 +111,7 @@ class Counter(DurableObject):
 | `await handle.fetch(request)` | Returns after the object's transaction commits. Raises `Rejected`, `RolledBack` or `OutcomeUnknown`. |
 | `self.ctx.sql.execute(sql, params)` | Bound parameters, `fetchone/fetchmany/fetchall`. Handles and cursors expire when the invocation ends. |
 | `with self.ctx.sql.transaction():` | A savepoint inside the invocation's transaction: an exception rolls back only the block. |
-| `DurableObject.fetch` | `def` or `async def`. |
+| `Kura.fetch` | `def` or `async def`. |
 | `db.prepare(sql).bind(*v)` | As in D1: `await .first()` (row or `None`), `await .first("col")` (one value), `await .all()` and `await .run()` (a `D1Result` with `.results`, `.success` and `.meta.changes / .last_row_id / .duration / .rows_read / .rows_written`), `await .raw(column_names=False)` (lists) |
 | `await db.batch([stmts])` | One transaction; returns a list of `D1Result`. Any failure (`QueryError`) rolls back the whole batch. |
 | `await db.exec(sql)` | Runs `;`-separated statements without parameters; returns `{"count", "duration"}`. |
@@ -113,7 +130,7 @@ Hoshiko owns every transaction. `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT` (use `ct
 ### Kitsune and Pyloquent
 
 [examples/bookshelf](examples/bookshelf) is a complete Kitsune application with Pyloquent models on the
-shared database, a Durable Object using Pyloquent, and a queue consumer and cron job using the same models.
+shared database, a kura using Pyloquent, and a queue consumer and cron job using the same models.
 
 `hoshiko new NAME` runs `kitsune new NAME --hoshiko`: a Kitsune application with `interface = "asgi"`, a
 shared database bound as `DB` and Pyloquent's `hoshiko` driver as the default connection. Models then work
@@ -121,14 +138,14 @@ unchanged; queries go through the database service and a Pyloquent transaction i
 
 - `python shokunin hoshiko:migrations` (or `pyloquent hoshiko:migrations`) compiles Pyloquent migrations into
   the `NNNN_*.sql` files Hoshiko applies on activation. Compiled files are never renumbered or rewritten.
-- Inside a Durable Object, `pyloquent.hoshiko.object_manager(self.ctx)` runs models on the object's own
+- Inside a kura, `pyloquent.hoshiko.object_manager(self.ctx)` runs models on the object's own
   database, with transactions as savepoints:
 
 ```python
 from pyloquent import use_manager
 from pyloquent.hoshiko import object_manager
 
-class Board(DurableObject):
+class Board(Kura):
     async def fetch(self, request):
         with use_manager(object_manager(self.ctx)):
             note = await Note.create({"text": request.text()})
@@ -160,7 +177,7 @@ outbound HTTP effects are outside these guarantees. Shared database calls follow
 ## Development features
 
 [examples/notes](examples/notes) uses every feature below, with
-[examples/gateway](examples/gateway) in front of it through a service binding; its README lists a
+[examples/gateway](examples/gateway) in front of it through a link; its README lists a
 command to try for each one.
 
 ### Bindings and events
@@ -171,13 +188,13 @@ routes = ["shop.example.com", "*.shop.example.com"]   # host routing when severa
 [triggers]
 crons = ["*/5 * * * *", "@daily"]                      # UTC; calls scheduled(event, env, ctx)
 
-[[kv_namespaces]]
+[[stores]]
 binding = "CACHE"
 id = "cache-v1"
 
-[[r2_buckets]]
+[[buckets]]
 binding = "FILES"
-bucket_name = "files-v1"
+bucket = "files-v1"
 
 [[queues.producers]]
 binding = "JOBS"
@@ -190,19 +207,19 @@ max_batch_timeout = 5
 max_retries = 3
 dead_letter_queue = "jobs-dead"
 
-[[services]]
+[[links]]
 binding = "AUTH"
-service = "auth"               # another application on this host
+hoshi = "auth"                 # another hoshi on this host
 ```
 
 | Interface | Behaviour |
 |---|---|
 | `await env.CACHE.get(key, type="text"/"json"/"bytes")`, `.get_with_metadata`, `.put(key, value, expiration_ttl=, metadata=)`, `.delete`, `.list(prefix=, cursor=)` | Key-value store (TTL at least 60 s). |
-| `await env.FILES.put(key, data, http_metadata=, custom_metadata=)`, `.get(key, range=)`, `.head`, `.delete`, `.list(prefix=, delimiter=)` | Object storage; `get` returns an `R2ObjectBody` (`.bytes()`, `.text()`, `.json()`, `.write_http_metadata(headers)`). |
+| `await env.FILES.put(key, data, http_metadata=, custom_metadata=)`, `.get(key, range=)`, `.head`, `.delete`, `.list(prefix=, delimiter=)` | File storage; `get` returns an `R2ObjectBody` (`.bytes()`, `.text()`, `.json()`, `.write_http_metadata(headers)`). |
 | `await env.JOBS.send(body)`, `.send_batch([...], delay_seconds=)` | Durable queue. In `queue(batch, env)`, call `message.ack()` / `message.retry(delay_seconds=)`; unacknowledged messages are acked when the handler returns and retried when it raises. |
 | `async def scheduled(event, env, ctx)` | `event.cron`, `event.scheduled_time` (ms), `ctx.wait_until(coro)`. |
 | `await env.AUTH.fetch(request)` | Calls the `auth` application in-process, without the network. |
-| `self.ctx.storage.set_alarm(ms_or_datetime)`, `get_alarm()`, `delete_alarm()` | Durable Object alarms; `def alarm(self, info)` runs in a transaction and retries with backoff (up to 6 attempts). |
+| `self.ctx.storage.set_alarm(ms_or_datetime)`, `get_alarm()`, `delete_alarm()` | Kura alarms; `def alarm(self, info)` runs in a transaction and retries with backoff (up to 6 attempts). |
 | `Response.stream(async_iterable)` | Chunked response, for server-sent events and large bodies. |
 | `return hoshiko.websocket(handler)` | Accept a WebSocket upgrade; `async def handler(ws)`: `async for msg in ws`, `await ws.send(...)`, `await ws.close()`. |
 
@@ -394,5 +411,5 @@ commit, lost acknowledgement, supervisor recovery without overlap, upgrade conti
 both sides of the switch, failed activation, overload and cancellation, storage failure, backups,
 shared-database visibility/atomicity/operations, a locked native wheel, ASGI apps, the D1-compatible
 API, and (when Kitsune and Pyloquent are installed, as in the CI `frameworks` job) a scaffolded Kitsune
-application using Pyloquent models on a shared database and inside Durable Objects. Some tests use the
+application using Pyloquent models on a shared database and inside kura. Some tests use the
 `HOSHIKO_TEST_FAULTS` environment variable for fault injection; never set it in production.

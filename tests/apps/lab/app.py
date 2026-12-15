@@ -6,7 +6,7 @@ import signal
 import time
 import uuid
 
-from hoshiko import DurableObject, Request, Response
+from hoshiko import Kura, Request, Response
 
 import impl
 
@@ -79,7 +79,7 @@ def _log_interval(path, start, end):
         os.fsync(fh.fileno())
 
 
-class Lab(DurableObject):
+class Lab(Kura):
     def __init__(self, ctx, env):
         super().__init__(ctx, env)
         self.token = uuid.uuid4().hex

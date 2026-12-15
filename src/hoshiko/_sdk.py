@@ -24,6 +24,8 @@ __all__ = [
     "SqlError",
     "WebSocketResponse",
     "websocket",
+    "Kura",
+    "KuraContext",
 ]
 
 
@@ -353,10 +355,12 @@ class ObjectContext:
         return self._sql_provider()
 
 
-class DurableObject:
-    """Base class for Durable Objects.
+class Kura:
+    """Base class for a kura (蔵, storehouse): a named, stateful object with its own SQLite database.
 
-    Subclasses implement a synchronous ``fetch(self, request) -> Response``.
+    Configure it under ``[kura.BINDING]`` in ``hoshi.toml`` and address one by name with
+    ``env.BINDING.get_by_name(name)``. Only one request runs at a time for a given kura.
+    Subclasses implement ``fetch(self, request) -> Response`` (``def`` or ``async def``).
     Hoshiko constructs a fresh instance after eviction, rollback or restart;
     only committed SQL state persists between instances.
     """
@@ -371,3 +375,8 @@ class DurableObject:
     # Subclasses may also define ``alarm(self, info)`` (sync or async). It runs
     # when the time set with ``self.ctx.storage.set_alarm(...)`` arrives, in a
     # transaction like ``fetch``; a failure rolls back and retries with backoff.
+
+
+# The Workers-style names remain available.
+DurableObject = Kura
+KuraContext = ObjectContext

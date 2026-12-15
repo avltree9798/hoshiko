@@ -232,7 +232,7 @@ def test_migration_failure_rolls_back_and_partial_progress(servers, tmp_path):
     # A second database.
     (project / "migrations/audit").mkdir(parents=True)
     (project / "migrations/audit/0001_log.sql").write_text("CREATE TABLE log (msg TEXT);\n")
-    with open(project / "worker.toml", "a") as fh:
+    with open(project / "hoshi.toml", "a") as fh:
         fh.write('\n[databases.audit]\ndatabase_id = "audit-v1"\nmigrations = "migrations/audit"\n')
     s = serve(servers, data).start()
     assert deploy(data, project).returncode == 0

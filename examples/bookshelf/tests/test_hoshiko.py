@@ -30,7 +30,7 @@ def test_books_shelves_queue_and_cron(hoshiko_dev):
         server.post(f"/api/books/{book_id}/read")
     wait_for(lambda: server.get(f"/api/books/{book_id}").json()["book"]["reads"] == 3)
 
-    # Each shelf is a Durable Object with its own database.
+    # Each shelf is a kura with its own database.
     assert server.post("/api/shelves/ann", json={"book_id": book_id}).json() == {
         "items": [{"book_id": book_id, "title": "Dune"}]}
     assert server.get("/api/shelves/bob").json() == {"items": []}

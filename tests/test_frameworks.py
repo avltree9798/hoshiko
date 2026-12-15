@@ -18,7 +18,7 @@ def test_new_minimal_project(servers, tmp_path):
     out = run_cli("new", "hello", "--template", "minimal", "--directory", str(tmp_path))
     assert out.returncode == 0, out.stderr
     project = tmp_path / "hello"
-    assert {p.name for p in project.iterdir()} >= {"worker.toml", "app.py", "requirements.lock"}
+    assert {p.name for p in project.iterdir()} >= {"hoshi.toml", "app.py", "requirements.lock"}
     s = servers(["dev", str(project)]).start()
     assert s.request("GET", "/")[2] == b"Hello from Hoshiko"
     assert s.json("POST", "/counters/a")[2] == {"value": 1}
@@ -57,7 +57,7 @@ Route.get("/boards/{board}/{text}", note)
 BOARD = '''
 from typing import Optional
 
-from hoshiko import DurableObject, Request, Response
+from hoshiko import Kura, Request, Response
 from pyloquent import Model, use_manager
 from pyloquent.hoshiko import object_manager
 
@@ -69,7 +69,7 @@ class Note(Model):
     text: str
 
 
-class Board(DurableObject):
+class Board(Kura):
     """One board per name, each with its own SQLite database, used through Pyloquent models."""
 
     async def fetch(self, request: Request) -> Response:
@@ -97,9 +97,11 @@ def test_kitsune_application_with_pyloquent(servers, tmp_path):
     (project / "app" / "objects").mkdir()
     (project / "app" / "objects" / "__init__.py").write_text("")
     (project / "app" / "objects" / "board.py").write_text(BOARD)
-    with open(project / "worker.toml", "a") as fh:
+    from hoshiko._manifest import manifest_path
+
+    with open(manifest_path(project), "a") as fh:
         fh.write(textwrap.dedent('''
-            [durable_objects.BOARDS]
+            [kura.BOARDS]
             class = "app.objects.board:Board"
             namespace_id = "boards-v1"
         '''))

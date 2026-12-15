@@ -3,7 +3,7 @@ import json
 import time
 
 import hoshiko
-from hoshiko import DurableObject, Request, Response
+from hoshiko import Kura, Request, Response
 
 VERSION = "v1"
 
@@ -89,7 +89,7 @@ async def queue(batch, env):
         message.ack()
 
 
-class Timer(DurableObject):
+class Timer(Kura):
     def fetch(self, request: Request) -> Response:
         sql = self.ctx.sql
         sql.execute("CREATE TABLE IF NOT EXISTS fired (n INTEGER)")
