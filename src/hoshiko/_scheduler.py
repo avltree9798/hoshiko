@@ -30,6 +30,7 @@ class Call:
     admitted: float = field(default_factory=time.monotonic)
     dispatched: float | None = None
     call_id: str = ""
+    kind: str = "fetch"  # or "alarm"
 
 
 class ObjectQueue:
@@ -70,8 +71,10 @@ class Scheduler:
     only after eviction or after the old executor has been reaped.
     """
 
-    def __init__(self, limits: Limits, version: int, spawn_executor: Callable):
+    def __init__(self, limits: Limits, version: int, spawn_executor: Callable,
+                 on_phase: Callable[[Call, dict], None] | None = None):
         self.limits = limits
+        self.on_phase = on_phase
         self.version = version
         self.spawn_executor = spawn_executor
         self.queues: dict[str, ObjectQueue] = {}
@@ -107,6 +110,19 @@ class Scheduler:
         if kind == "phase":
             if slot.current and slot.current.call_id == h["id"]:
                 slot.committing = True
+                if "alarm" in h:
+                    # The executor waits for this answer before it commits.
+                    ok, error = True, None
+                    try:
+                        if self.on_phase is not None:
+                            self.on_phase(slot.current, h)
+                    except Exception as exc:  # noqa: BLE001
+                        ok, error = False, f"could not record the alarm: {exc}"
+                        slot.committing = False
+                    try:
+                        slot.child.send({"t": "phase_ack", "id": h["id"], "ok": ok, "error": error})
+                    except ConnectionError:
+                        pass
         elif kind == "result":
             call = slot.current
             if call is None or call.call_id != h["id"]:
@@ -282,6 +298,7 @@ class Scheduler:
                     "name": call.name,
                     "request_id": call.request_id,
                     "request": call.request,
+                    "kind": call.kind,
                 },
                 call.body,
             )

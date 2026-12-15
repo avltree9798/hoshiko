@@ -17,6 +17,7 @@ the executor died) from an unknown outcome (marker seen, no reply).
 from __future__ import annotations
 
 import asyncio
+import collections
 import inspect
 import logging
 import os
@@ -25,6 +26,8 @@ import sqlite3
 import sys
 import time
 import traceback
+from datetime import datetime
+from types import SimpleNamespace
 
 from . import _protocol as proto
 from ._child import (
@@ -94,6 +97,12 @@ def verify_identity(conn: sqlite3.Connection, identity: tuple[str, str, str], *,
                 name BLOB NOT NULL
             )"""
         )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS _hoshiko_alarm (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                at_ms INTEGER NOT NULL
+            )"""
+        )
         row = conn.execute("SELECT app_id, namespace_id, name FROM _hoshiko_identity").fetchone()
         encoded = name.encode("utf-8")
         if row is None:
@@ -114,10 +123,47 @@ def verify_identity(conn: sqlite3.Connection, identity: tuple[str, str, str], *,
         raise
 
 
+class ObjectStorage:
+    """``ctx.storage``: the object's alarm. Reads and writes join the invocation's transaction."""
+
+    def __init__(self, slot: "Slot"):
+        self._slot = slot
+
+    def _conn(self) -> sqlite3.Connection:
+        if self._slot.sql is None or self._slot.conn is None:
+            raise SqlError("ctx.storage is only available while the object is handling an invocation")
+        return self._slot.conn
+
+    def get_alarm(self) -> int | None:
+        """The scheduled alarm time in milliseconds since the epoch, or ``None``."""
+        row = self._conn().execute("SELECT at_ms FROM _hoshiko_alarm").fetchone()
+        return None if row is None else row[0]
+
+    def set_alarm(self, when: "datetime | int | float") -> None:
+        """Schedule ``alarm()`` at ``when``: a datetime, or milliseconds since the epoch."""
+        if isinstance(when, datetime):
+            if when.tzinfo is None:
+                raise ValueError("set_alarm() needs a timezone-aware datetime")
+            at_ms = int(when.timestamp() * 1000)
+        elif isinstance(when, (int, float)) and not isinstance(when, bool):
+            at_ms = int(when)
+        else:
+            raise TypeError("set_alarm() takes a datetime or milliseconds since the epoch")
+        conn = self._conn()
+        conn.execute("INSERT INTO _hoshiko_alarm (singleton, at_ms) VALUES (1, ?) "
+                     "ON CONFLICT (singleton) DO UPDATE SET at_ms = excluded.at_ms", (at_ms,))
+        self._slot.alarm_touched = True
+
+    def delete_alarm(self) -> None:
+        self._conn().execute("DELETE FROM _hoshiko_alarm")
+        self._slot.alarm_touched = True
+
+
 class Slot:
     """Ownership state for one identity inside this executor."""
 
-    __slots__ = ("digest", "identity", "binding", "lock", "conn", "instance", "sql", "auth", "commits")
+    __slots__ = ("digest", "identity", "binding", "lock", "conn", "instance", "sql", "auth", "commits",
+                 "alarm_touched", "storage")
 
     def __init__(self, digest: str, identity: tuple[str, str, str], binding: str, lock: FileLock):
         self.digest = digest
@@ -129,6 +175,8 @@ class Slot:
         self.sql: SqlStorage | None = None
         self.auth = Authorizer()
         self.commits = 0
+        self.alarm_touched = False
+        self.storage = ObjectStorage(self)
 
     def current_sql(self) -> SqlStorage:
         if self.sql is None:
@@ -163,7 +211,8 @@ class Executor:
         self.version = config["version"]
         self.slots: dict[str, Slot] = {}
         self.classes: dict[str, type] = {}
-        self.env = _Env(config["manifest"].get("vars", {}))
+        self.env = _Env({**config["manifest"].get("vars", {}), **config.get("secrets", {})})
+        self.deferred: collections.deque = collections.deque()
         set_env(self.env)
         self.loop = asyncio.new_event_loop()
         self.faults = faults()
@@ -181,7 +230,7 @@ class Executor:
 
     def run(self) -> None:
         while True:
-            frame = proto.recv_frame(self.sock)
+            frame = self.deferred.popleft() if self.deferred else proto.recv_frame(self.sock)
             if frame is None:
                 break
             header, body = frame
@@ -272,7 +321,9 @@ class Executor:
                 return
 
         conn = slot.conn
-        request = proto.request_from_wire(h["request"], body)
+        kind = h.get("kind", "fetch")
+        request = proto.request_from_wire(h["request"], body) if kind == "fetch" else None
+        slot.alarm_touched = False
 
         # 2. Begin the transaction before the handler runs.
         try:
@@ -282,15 +333,41 @@ class Executor:
             self.reply(call_id, "rejected", f"could not begin transaction: {exc}")
             return
 
+        if kind == "alarm":
+            row = conn.execute("SELECT at_ms FROM _hoshiko_alarm").fetchone()
+            if row is None or row[0] > time.time() * 1000:
+                # Not due (moved or deleted since it was indexed): nothing to run.
+                conn.execute("ROLLBACK")
+                self.send({"t": "result", "id": call_id, "outcome": "committed", "skipped": True,
+                           "alarm": None if row is None else row[0]})
+                return
+            conn.execute("DELETE FROM _hoshiko_alarm")
+            slot.alarm_touched = True
+
         slot.sql = SqlStorage(
             conn, slot.auth, max_sql_length=self.limits.max_sql_length, max_params=self.limits.max_sql_params
         )
         # 3. Run the handler and fully serialise the response.
         try:
             if slot.instance is None:
-                ctx = ObjectContext(ObjectId(namespace_id, name, digest), slot.current_sql)
+                ctx = ObjectContext(ObjectId(namespace_id, name, digest), slot.current_sql, slot.storage)
                 slot.instance = cls(ctx, self.env)
-            response = slot.instance.fetch(request)
+            if kind == "alarm":
+                handler = getattr(slot.instance, "alarm", None)
+                if handler is None:
+                    raise TypeError(f"{cls.__name__} set an alarm but defines no alarm() method")
+                retry = int(h["request"].get("retry_count", 0))
+                info = SimpleNamespace(retry_count=retry, is_retry=retry > 0)
+                try:
+                    takes_info = len(inspect.signature(handler).parameters) >= 1
+                except (TypeError, ValueError):
+                    takes_info = True
+                result = handler(info) if takes_info else handler()
+                if inspect.isawaitable(result):
+                    self.loop.run_until_complete(result)
+                response = Response(status=204)
+            else:
+                response = slot.instance.fetch(request)
             if inspect.isawaitable(response):
                 # ``async def fetch`` runs to completion on this executor's own
                 # loop; the object still handles one invocation at a time.
@@ -325,8 +402,18 @@ class Executor:
             self.reply(call_id, "unknown", "transaction ended unexpectedly inside the handler")
             return
 
-        # 4. Commit after announcing it.
-        self.send({"t": "phase", "id": call_id, "phase": "committing"})
+        # 4. Commit after announcing it. A changed alarm is indexed by the supervisor first.
+        phase = {"t": "phase", "id": call_id, "phase": "committing"}
+        if slot.alarm_touched:
+            row = conn.execute("SELECT at_ms FROM _hoshiko_alarm").fetchone()
+            phase["alarm"] = None if row is None else row[0]
+        self.send(phase)
+        if "alarm" in phase:
+            ack = self._wait_phase_ack(call_id)
+            if not ack.get("ok"):
+                slot.discard()
+                self.reply(call_id, "rolled_back", ack.get("error") or "the alarm could not be recorded")
+                return
         try:
             conn.execute("COMMIT")
         except sqlite3.Error as exc:
@@ -343,13 +430,23 @@ class Executor:
             return
 
         slot.commits += 1
-        if any(marker in request.url for marker in self.faults.get("kill_after_commit_urls", [])):
+        if request is not None and any(marker in request.url for marker in self.faults.get("kill_after_commit_urls", [])):
             os.kill(os.getpid(), 9)
             time.sleep(10)
         # 5. Reply.
         self.sock.sendall(frame)
         if slot.commits % 1000 == 0:
             self._checkpoint(slot)
+
+
+    def _wait_phase_ack(self, call_id: str) -> dict:
+        while True:
+            frame = proto.recv_frame(self.sock)
+            if frame is None:
+                raise proto.ProtocolError("supervisor closed the channel during commit")
+            if frame[0].get("t") == "phase_ack" and frame[0].get("id") == call_id:
+                return frame[0]
+            self.deferred.append(frame)
 
 
 def main() -> None:

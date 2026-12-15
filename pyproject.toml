@@ -21,6 +21,9 @@ test = ["pytest>=8"]
 [project.scripts]
 hoshiko = "hoshiko.cli:main"
 
+[project.entry-points.pytest11]
+"hoshiko.pytest_plugin" = "hoshiko.pytest_plugin"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

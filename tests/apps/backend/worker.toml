@@ -1,0 +1,4 @@
+name = "backend"
+entrypoint = "app:fetch"
+python = "3.13"
+routes = ["backend.test"]

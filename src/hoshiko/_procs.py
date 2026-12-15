@@ -47,6 +47,26 @@ def runtime_path(data_root: Path) -> Path:
     return runtime
 
 
+_output_tasks: set[asyncio.Task] = set()
+
+
+async def _forward_output(stream: asyncio.StreamReader, label: str) -> None:
+    """Relay a child's stdout/stderr (application prints included) to the log stream."""
+    from ._log import forward_child_line
+
+    while True:
+        try:
+            line = await stream.readline()
+        except (ValueError, asyncio.LimitOverrunError):
+            # A single line longer than the stream limit: read what is there.
+            line = await stream.read(65536)
+        except (ConnectionError, OSError):
+            return
+        if not line:
+            return
+        forward_child_line(line.decode("utf-8", "replace"), label)
+
+
 class Child:
     """A running child with a framed socket channel."""
 
@@ -142,9 +162,15 @@ async def spawn(
             module,
             pass_fds=(child_fd, liveness.read_fd),
             stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
             env=env,
             cwd=cwd,
         )
+        label = f"{role}[{proc.pid}]"
+        for stream in (proc.stdout, proc.stderr):
+            _output_tasks.add(t := asyncio.create_task(_forward_output(stream, label)))
+            t.add_done_callback(_output_tasks.discard)
     finally:
         os.set_inheritable(liveness.read_fd, False)
         child_sock.close()

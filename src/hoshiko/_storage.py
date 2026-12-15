@@ -268,6 +268,26 @@ class ControlDB:
                     switched_at REAL NOT NULL
                 )"""
             )
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS secrets (
+                    app_id TEXT NOT NULL REFERENCES applications(app_id),
+                    name TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (app_id, name)
+                )"""
+            )
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS alarms (
+                    app_id TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    namespace_id TEXT NOT NULL,
+                    name BLOB NOT NULL,
+                    at_ms INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (app_id, key)
+                )"""
+            )
             row = self.conn.execute("SELECT value FROM meta WHERE key='layout_version'").fetchone()
             if row is None:
                 self.conn.execute(
@@ -341,16 +361,13 @@ class ControlDB:
                 (app_id, version, time.time()),
             )
 
-    def active(self) -> dict | None:
-        row = self.conn.execute(
-            """SELECT a.app_id, ap.name, a.version, d.kind, d.source_digest, d.manifest
+    _ACTIVE_SQL = """SELECT a.app_id, ap.name, a.version, d.kind, d.source_digest, d.manifest
                FROM active_deployment a
                JOIN applications ap ON ap.app_id = a.app_id
-               JOIN deployments d ON d.app_id = a.app_id AND d.version = a.version
-               ORDER BY a.switched_at DESC LIMIT 1"""
-        ).fetchone()
-        if row is None:
-            return None
+               JOIN deployments d ON d.app_id = a.app_id AND d.version = a.version"""
+
+    @staticmethod
+    def _active_row(row) -> dict:
         return {
             "app_id": row[0],
             "name": row[1],
@@ -359,6 +376,65 @@ class ControlDB:
             "source_digest": row[4],
             "manifest": json.loads(row[5]),
         }
+
+    def active(self) -> dict | None:
+        """The most recently switched active deployment (any application)."""
+        row = self.conn.execute(self._ACTIVE_SQL + " ORDER BY a.switched_at DESC LIMIT 1").fetchone()
+        return None if row is None else self._active_row(row)
+
+    def active_all(self) -> list[dict]:
+        """Every application's active deployment, oldest switch first."""
+        return [self._active_row(r) for r in self.conn.execute(self._ACTIVE_SQL + " ORDER BY a.switched_at")]
+
+    # ------------------------------------------------------------ secrets
+
+    def put_secret(self, app_id: str, name: str, value: str) -> None:
+        with self._tx():
+            self.conn.execute(
+                "INSERT INTO secrets (app_id, name, value, updated_at) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (app_id, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (app_id, name, value, time.time()),
+            )
+
+    def delete_secret(self, app_id: str, name: str) -> bool:
+        with self._tx():
+            cur = self.conn.execute("DELETE FROM secrets WHERE app_id=? AND name=?", (app_id, name))
+            return cur.rowcount > 0
+
+    def secrets(self, app_id: str) -> dict[str, str]:
+        rows = self.conn.execute("SELECT name, value FROM secrets WHERE app_id=? ORDER BY name", (app_id,))
+        return {r[0]: r[1] for r in rows}
+
+    # ------------------------------------------------------------ alarms index
+
+    def set_alarm(self, app_id: str, key: str, namespace_id: str, name: str, at_ms: int | None) -> None:
+        """Record (or clear) an object's alarm. The object database is the source of truth."""
+        with self._tx():
+            if at_ms is None:
+                self.conn.execute("DELETE FROM alarms WHERE app_id=? AND key=?", (app_id, key))
+            else:
+                self.conn.execute(
+                    "INSERT INTO alarms (app_id, key, namespace_id, name, at_ms, attempts) VALUES (?, ?, ?, ?, ?, 0) "
+                    "ON CONFLICT (app_id, key) DO UPDATE SET at_ms = excluded.at_ms, attempts = 0",
+                    (app_id, key, namespace_id, name.encode("utf-8"), int(at_ms)),
+                )
+
+    def due_alarms(self, app_id: str, now_ms: int, limit: int = 100) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT key, namespace_id, name, at_ms, attempts FROM alarms WHERE app_id=? AND at_ms<=? "
+            "ORDER BY at_ms LIMIT ?",
+            (app_id, now_ms, limit),
+        )
+        return [
+            {"key": r[0], "namespace_id": r[1], "name": bytes(r[2]).decode("utf-8"), "at_ms": r[3], "attempts": r[4]}
+            for r in rows
+        ]
+
+    def reschedule_alarm(self, app_id: str, key: str, at_ms: int, attempts: int) -> None:
+        with self._tx():
+            self.conn.execute(
+                "UPDATE alarms SET at_ms=?, attempts=? WHERE app_id=? AND key=?", (at_ms, attempts, app_id, key)
+            )
 
     def deployments(self, app_id: str) -> list[dict]:
         rows = self.conn.execute(

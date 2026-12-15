@@ -22,6 +22,8 @@ __all__ = [
     "ObjectRolledBack",
     "OutcomeUnknown",
     "SqlError",
+    "WebSocketResponse",
+    "websocket",
 ]
 
 
@@ -231,9 +233,9 @@ class Request:
 
 
 class Response:
-    """An HTTP response with a fully buffered, bounded body."""
+    """An HTTP response: a buffered, bounded body, or a stream (:meth:`stream`)."""
 
-    __slots__ = ("status", "headers", "body")
+    __slots__ = ("status", "headers", "body", "body_stream")
 
     def __init__(
         self,
@@ -247,6 +249,20 @@ class Response:
         self.status = status
         self.headers = Headers(headers)
         self.body = _as_body(body)
+        self.body_stream = None
+
+    @classmethod
+    def stream(cls, chunks, *, status: int = 200, headers=None) -> "Response":
+        """A response whose body is produced by an (async) iterable of ``bytes`` or ``str``.
+
+        The client receives each chunk as it is produced (chunked transfer
+        encoding), so this suits server-sent events and large downloads.
+        """
+        if not (hasattr(chunks, "__aiter__") or hasattr(chunks, "__iter__")) or isinstance(chunks, (bytes, str)):
+            raise TypeError("Response.stream() takes an iterable or async iterable of bytes or str chunks")
+        response = cls(b"", status=status, headers=headers)
+        response.body_stream = chunks
+        return response
 
     @classmethod
     def text(cls, text: str, *, status: int = 200, headers=None) -> "Response":
@@ -270,7 +286,40 @@ class Response:
         return _json.loads(self.body)
 
     def __repr__(self) -> str:
+        if self.body_stream is not None:
+            return f"<Response {self.status} (streamed)>"
         return f"<Response {self.status} ({len(self.body)} bytes)>"
+
+
+class WebSocketResponse(Response):
+    """Returned from ``fetch`` to accept a WebSocket upgrade; see :func:`websocket`."""
+
+    __slots__ = ("handler", "protocol")
+
+    def __init__(self, handler, *, protocol: str | None = None, headers=None):
+        super().__init__(b"", status=200, headers=headers)
+        self.status = 101
+        self.handler = handler
+        self.protocol = protocol
+
+
+def websocket(handler, *, protocol: str | None = None, headers=None) -> WebSocketResponse:
+    """Accept a WebSocket upgrade and hand the connection to ``async handler(ws)``.
+
+    Use it from ``fetch`` when the request carries ``Upgrade: websocket``::
+
+        async def fetch(request, env):
+            if request.headers.get("upgrade", "").lower() == "websocket":
+                return hoshiko.websocket(echo)
+            return hoshiko.Response.text("use a WebSocket client")
+
+        async def echo(ws):
+            async for message in ws:
+                await ws.send(message)
+    """
+    if not callable(handler):
+        raise TypeError("websocket() needs an async handler(ws)")
+    return WebSocketResponse(handler, protocol=protocol, headers=headers)
 
 
 # --------------------------------------------------------------------------
@@ -292,11 +341,12 @@ class ObjectId:
 
 
 class ObjectContext:
-    """Per-instance context. ``sql`` is valid only during an invocation."""
+    """Per-instance context. ``sql`` and ``storage`` are valid only during an invocation."""
 
-    def __init__(self, object_id: ObjectId, sql_provider):
+    def __init__(self, object_id: ObjectId, sql_provider, storage: Any = None):
         self.id = object_id
         self._sql_provider = sql_provider
+        self.storage = storage
 
     @property
     def sql(self):
@@ -317,3 +367,7 @@ class DurableObject:
 
     def fetch(self, request: Request) -> Response:  # pragma: no cover - default
         return Response.text("Not implemented", status=501)
+
+    # Subclasses may also define ``alarm(self, info)`` (sync or async). It runs
+    # when the time set with ``self.ctx.storage.set_alarm(...)`` arrives, in a
+    # transaction like ``fetch``; a failure rolls back and retries with backoff.

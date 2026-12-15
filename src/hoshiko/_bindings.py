@@ -257,3 +257,225 @@ class PreparedStatement:
 
     def __repr__(self) -> str:
         return f"<PreparedStatement {self.sql!r}>"
+
+
+# ---------------------------------------------------------------- KV, R2, queues, services
+#
+# These follow the Workers API shapes (KV get/put/delete/list, R2 put/get/head/delete/list,
+# Queue send/send_batch, service fetch), with Python naming.
+
+import json as _json
+from datetime import datetime as _datetime, timezone as _timezone
+
+
+class BindingError(RuntimeError):
+    """A KV, bucket, queue or service operation failed."""
+
+
+async def _resource(transport, kind: str, binding: str, op: str, args: dict | None = None, body: bytes = b""):
+    meta, data = await transport.call_resource(kind, binding, op, args or {}, body)
+    if meta.get("outcome") != "ok":
+        raise BindingError(meta.get("error") or meta.get("outcome") or "operation failed")
+    return meta, data
+
+
+def _to_bytes(value) -> tuple[bytes, str]:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value), "bytes"
+    if isinstance(value, str):
+        return value.encode("utf-8"), "text"
+    raise TypeError("value must be str or bytes")
+
+
+class KVNamespace:
+    """``env.<binding>`` for a KV namespace."""
+
+    def __init__(self, binding: str, transport: Transport):
+        self._binding = binding
+        self._t = transport
+
+    @staticmethod
+    def _decode(data: bytes, type: str):
+        if type == "text":
+            return data.decode("utf-8")
+        if type == "json":
+            return _json.loads(data)
+        if type in ("bytes", "arrayBuffer", "stream"):
+            return data
+        raise ValueError("type must be 'text', 'json' or 'bytes'")
+
+    async def get(self, key: str, type: str = "text"):
+        """Return the value, or ``None`` if the key does not exist."""
+        meta, data = await _resource(self._t, "kv", self._binding, "get", {"key": key})
+        return self._decode(data, type) if meta["found"] else None
+
+    async def get_with_metadata(self, key: str, type: str = "text") -> dict:
+        meta, data = await _resource(self._t, "kv", self._binding, "get", {"key": key})
+        if not meta["found"]:
+            return {"value": None, "metadata": None}
+        return {"value": self._decode(data, type), "metadata": meta.get("metadata")}
+
+    async def put(self, key: str, value, *, expiration: float | None = None, expiration_ttl: float | None = None,
+                  metadata=None) -> None:
+        data, _ = _to_bytes(value)
+        await _resource(self._t, "kv", self._binding, "put",
+                        {"key": key, "expiration": expiration, "expiration_ttl": expiration_ttl, "metadata": metadata},
+                        data)
+
+    async def delete(self, key: str) -> None:
+        await _resource(self._t, "kv", self._binding, "delete", {"key": key})
+
+    async def list(self, *, prefix: str = "", limit: int = 1000, cursor: str | None = None) -> dict:
+        meta, _ = await _resource(self._t, "kv", self._binding, "list",
+                                  {"prefix": prefix, "limit": limit, "cursor": cursor})
+        return meta["result"]
+
+    def __repr__(self) -> str:
+        return f"<KVNamespace {self._binding}>"
+
+
+class R2Object:
+    """Metadata of a stored object."""
+
+    def __init__(self, info: dict):
+        self.key: str = info["key"]
+        self.size: int = info["size"]
+        self.etag: str = info["etag"]
+        self.http_etag = f'"{info["etag"]}"'
+        self.version: str = info["version"]
+        self.uploaded = _datetime.fromtimestamp(info["uploaded"], _timezone.utc)
+        self.http_metadata: dict = info["http_metadata"]
+        self.custom_metadata: dict = info["custom_metadata"]
+
+    def write_http_metadata(self, headers) -> None:
+        """Copy content-type and friends onto response headers."""
+        names = {"content_type": "content-type", "content_language": "content-language",
+                 "content_disposition": "content-disposition", "content_encoding": "content-encoding",
+                 "cache_control": "cache-control"}
+        for key, value in self.http_metadata.items():
+            headers.set(names.get(key, key.replace("_", "-")), value)
+
+    def __repr__(self) -> str:
+        return f"<R2Object {self.key!r} {self.size} bytes>"
+
+
+class R2ObjectBody(R2Object):
+    def __init__(self, info: dict, body: bytes):
+        super().__init__(info)
+        self.body = body
+
+    def bytes(self) -> bytes:
+        return self.body
+
+    def text(self) -> str:
+        return self.body.decode("utf-8")
+
+    def json(self):
+        return _json.loads(self.body)
+
+
+class R2Bucket:
+    """``env.<binding>`` for an R2-style bucket."""
+
+    def __init__(self, binding: str, transport: Transport):
+        self._binding = binding
+        self._t = transport
+
+    async def put(self, key: str, value, *, http_metadata: dict | None = None,
+                  custom_metadata: dict | None = None) -> R2Object:
+        data, _ = _to_bytes(value)
+        meta, _ = await _resource(self._t, "r2", self._binding, "put",
+                                  {"key": key, "http_metadata": http_metadata, "custom_metadata": custom_metadata}, data)
+        return R2Object(meta["object"])
+
+    async def get(self, key: str, *, range: dict | None = None) -> R2ObjectBody | None:
+        meta, data = await _resource(self._t, "r2", self._binding, "get", {"key": key, "range": range})
+        return R2ObjectBody(meta["object"], data) if meta["object"] else None
+
+    async def head(self, key: str) -> R2Object | None:
+        meta, _ = await _resource(self._t, "r2", self._binding, "head", {"key": key})
+        return R2Object(meta["object"]) if meta["object"] else None
+
+    async def delete(self, keys) -> None:
+        await _resource(self._t, "r2", self._binding, "delete", {"keys": [keys] if isinstance(keys, str) else list(keys)})
+
+    async def list(self, *, prefix: str = "", limit: int = 1000, cursor: str | None = None,
+                   delimiter: str | None = None) -> dict:
+        meta, _ = await _resource(self._t, "r2", self._binding, "list",
+                                  {"prefix": prefix, "limit": limit, "cursor": cursor, "delimiter": delimiter})
+        result = meta["result"]
+        result["objects"] = [R2Object(o) for o in result["objects"]]
+        return result
+
+    def __repr__(self) -> str:
+        return f"<R2Bucket {self._binding}>"
+
+
+def _encode_message(body, content_type: str | None) -> tuple[bytes, str]:
+    ct = content_type or ("bytes" if isinstance(body, (bytes, bytearray, memoryview)) else
+                          "text" if isinstance(body, str) else "json")
+    if ct == "json":
+        return _json.dumps(body).encode("utf-8"), ct
+    if ct == "text":
+        if not isinstance(body, str):
+            raise TypeError("a 'text' message body must be a str")
+        return body.encode("utf-8"), ct
+    if ct == "bytes":
+        if not isinstance(body, (bytes, bytearray, memoryview)):
+            raise TypeError("a 'bytes' message body must be bytes")
+        return bytes(body), ct
+    raise ValueError("content_type must be 'json', 'text' or 'bytes'")
+
+
+def decode_message(data: bytes, content_type: str):
+    if content_type == "json":
+        return _json.loads(data)
+    if content_type == "text":
+        return data.decode("utf-8")
+    return data
+
+
+class Queue:
+    """``env.<binding>`` for a queue producer."""
+
+    def __init__(self, binding: str, transport: Transport):
+        self._binding = binding
+        self._t = transport
+
+    async def send(self, body, *, content_type: str | None = None, delay_seconds: float = 0) -> None:
+        await self.send_batch([{"body": body, "content_type": content_type, "delay_seconds": delay_seconds}])
+
+    async def send_batch(self, messages, *, delay_seconds: float = 0) -> None:
+        specs, chunks = [], []
+        for m in messages:
+            if not isinstance(m, dict) or "body" not in m:
+                raise TypeError("send_batch takes dicts with a 'body' key")
+            data, ct = _encode_message(m["body"], m.get("content_type"))
+            specs.append({"size": len(data), "content_type": ct,
+                          "delay_seconds": m.get("delay_seconds") or delay_seconds})
+            chunks.append(data)
+        await _resource(self._t, "queue", self._binding, "send", {"messages": specs}, b"".join(chunks))
+
+    def __repr__(self) -> str:
+        return f"<Queue {self._binding}>"
+
+
+class Service:
+    """``env.<binding>`` for a service binding: another application on this host."""
+
+    def __init__(self, binding: str, service: str, transport: Transport):
+        self._binding = binding
+        self._service = service
+        self._t = transport
+
+    async def fetch(self, request: Request) -> Response:
+        if not isinstance(request, Request):
+            raise TypeError("service.fetch expects a hoshiko.Request")
+        meta, body = await self._t.call_service(self._binding, request)
+        if meta.get("outcome") != "ok":
+            raise BindingError(meta.get("error") or f"service {self._service!r} is unavailable")
+        r = meta["response"]
+        return Response(body, status=r["status"], headers=[tuple(h) for h in r["headers"]])
+
+    def __repr__(self) -> str:
+        return f"<Service {self._binding} -> {self._service}>"

@@ -8,15 +8,19 @@ import itertools
 import json
 import logging
 import os
+import re
 import signal
 import socket
 import sqlite3
 import sys
 import time
+import traceback
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from datetime import datetime, timezone
 from typing import Callable
+from urllib.parse import urlsplit
 
 from . import _protocol as proto
 from ._build import (
@@ -29,14 +33,19 @@ from ._build import (
     validate,
 )
 from ._child import faults
-from ._http import HttpError, encode_response, read_request_with_continue, simple_response
+from ._cron import Cron, parse_cron
+from ._http import HOP_BY_HOP, HttpError, encode_head, encode_response, read_request_with_continue, simple_response
 from ._limits import Limits
 from ._log import configure as configure_logging
 from ._log import event
+from ._log import subscribe as log_subscribe
+from ._log import unsubscribe as log_unsubscribe
 from ._manifest import Manifest, ManifestError, load_manifest
-from ._migrations import Migration, MigrationError
+from ._migrations import Migration, MigrationError, split_statements
 from ._procs import Child, ChildStartError, Liveness, runtime_path, spawn
+from ._resources import ResourceError, ResourceStore
 from ._scheduler import Call, Scheduler
+from ._websocket import WebSocketSession, is_websocket_upgrade, websocket_accept_key
 from ._storage import (
     ControlDB,
     DataDir,
@@ -52,6 +61,9 @@ from ._storage import (
 )
 
 log = logging.getLogger("hoshiko.supervisor")
+
+SECRET_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+_SKIP_DIRS = {"__pycache__", "node_modules", "venv", "env", "build", "dist"}
 
 
 class ActivationError(RuntimeError):
@@ -77,6 +89,8 @@ class WorkerSlot:
         self.index = index
         self.child = child
         self.pending: dict[str, asyncio.Future] = {}
+        self.streams: dict[str, asyncio.Queue] = {}
+        self.sockets: dict[str, WebSocketSession] = {}
 
 
 # --------------------------------------------------------------------------
@@ -95,8 +109,10 @@ class Deployment:
         source_dir: Path,
         python: str,
         migrations: dict[str, list[Migration]],
+        secrets: dict[str, str] | None = None,
     ):
         self.sup = sup
+        self.secrets = dict(secrets or {})
         self.app_id = app_id
         self.version = version
         self.kind = kind
@@ -124,6 +140,7 @@ class Deployment:
             "source_dir": str(self.source_dir),
             "manifest": self.manifest.to_dict(),
             "limits": self.sup.limits.to_dict(),
+            "secrets": self.secrets,
         }
 
     def _child_env(self) -> dict:
@@ -165,7 +182,8 @@ class Deployment:
             raise
 
     async def start_executors(self) -> None:
-        self.scheduler = Scheduler(self.sup.limits, self.version, lambda: self._spawn("executor", "hoshiko._executor"))
+        self.scheduler = Scheduler(self.sup.limits, self.version, lambda: self._spawn("executor", "hoshiko._executor"),
+                                   on_phase=self.on_object_phase)
         if self.manifest.durable_objects:
             for i in range(self.sup.limits.executors):
                 self.scheduler.add_executor(i, await self._spawn("executor", "hoshiko._executor"))
@@ -190,6 +208,11 @@ class Deployment:
             if not fut.done():
                 fut.set_result(({"t": "http_response", "outcome": "worker_exit"}, b""))
         slot.pending.clear()
+        for stream in slot.streams.values():
+            stream.put_nowait(("error", b""))
+        slot.streams.clear()
+        for session in list(slot.sockets.values()):
+            session.worker_gone()
         if self.closing:
             return
         event(log, "http worker exited; replacing it", logging.WARNING, pid=slot.child.pid,
@@ -203,12 +226,43 @@ class Deployment:
         kind = h["t"]
         if kind == "http_response":
             fut = slot.pending.pop(h["id"], None)
+            if h.get("stream"):
+                stream: asyncio.Queue = asyncio.Queue()
+                slot.streams[h["id"]] = stream
+                call_id = h["id"]
+
+                def cancel() -> None:
+                    slot.streams.pop(call_id, None)
+                    with contextlib.suppress(ConnectionError, OSError):
+                        slot.child.send({"t": "http_cancel", "id": call_id})
+
+                h = dict(h, stream=stream, cancel=cancel)
             if fut is not None and not fut.done():
                 fut.set_result((h, body))
+        elif kind == "http_chunk":
+            stream = slot.streams.get(h["id"])
+            if stream is not None:
+                stream.put_nowait(("chunk", body))
+        elif kind == "http_end":
+            stream = slot.streams.pop(h["id"], None)
+            if stream is not None:
+                stream.put_nowait(("end" if h.get("ok") else "error", b""))
+        elif kind in ("ws_accept", "ws_reject", "ws_send", "ws_close"):
+            session = slot.sockets.get(h["id"])
+            if session is not None:
+                session.on_worker_frame(h, body)
         elif kind == "object_call":
             self._track(self._object_call(slot, h, body))
         elif kind == "db_call":
             self._track(self._db_call(slot, h))
+        elif kind == "task_result":
+            fut = slot.pending.pop(h["id"], None)
+            if fut is not None and not fut.done():
+                fut.set_result((h, body))
+        elif kind == "res_call":
+            self._track(self._res_call(slot, h, body))
+        elif kind == "service_call":
+            self._track(self._service_call(slot, h, body))
 
     async def _reply(self, slot: WorkerSlot, call_id: str, meta: dict, body: bytes = b"") -> None:
         if not slot.child.alive:
@@ -230,20 +284,32 @@ class Deployment:
         except (TypeError, ValueError) as exc:
             await self._reply(slot, h["id"], {"outcome": "rejected", "error": str(exc), "request_id": rid})
             return
+        meta, rbody = await self.invoke_object(spec, name, h["request"], body, rid)
+        await self._reply(slot, h["id"], dict(meta, request_id=rid), rbody)
+
+    async def invoke_object(self, spec, name: str, request: dict, body: bytes, rid: str | None,
+                            kind: str = "fetch") -> tuple[dict, bytes]:
+        if self.scheduler is None:
+            return {"outcome": "rejected", "error": "this deployment has no object executors"}, b""
         fut = asyncio.get_running_loop().create_future()
         call = Call(
             key=identity_digest(self.app_id, spec.namespace_id, name),
             binding=spec.binding,
             namespace_id=spec.namespace_id,
             name=name,
-            request=h["request"],
+            request=request,
             body=body,
             request_id=rid,
             future=fut,
+            kind=kind,
         )
         self.scheduler.admit(call)
-        meta, rbody = await fut
-        await self._reply(slot, h["id"], dict(meta, request_id=rid), rbody)
+        return await fut
+
+    def on_object_phase(self, call: Call, h: dict) -> None:
+        """Keep the alarm index in step before an object's transaction commits."""
+        if "alarm" in h:
+            self.sup.control.set_alarm(self.app_id, call.key, call.namespace_id, call.name, h["alarm"])
 
     async def _db_call(self, slot: WorkerSlot, h: dict) -> None:
         spec = self.manifest.databases.get(h["binding"])
@@ -263,6 +329,78 @@ class Deployment:
         meta = {k: v for k, v in meta.items() if k in ("outcome", "error", "result")}
         meta["request_id"] = rid
         await self._reply(slot, h["id"], meta, body)
+
+    async def _res_call(self, slot: WorkerSlot, h: dict, body: bytes) -> None:
+        kind = h.get("kind")
+        m = self.manifest
+        targets = {"kv": m.kv_namespaces, "r2": m.r2_buckets, "queue": m.queue_producers}.get(kind, {})
+        target = targets.get(h.get("binding"))
+        rid = h.get("request_id")
+        if target is None:
+            await self._reply(slot, h["id"], {"outcome": "error", "error": f"unknown {kind} binding",
+                                              "request_id": rid})
+            return
+        try:
+            meta, data = await self.sup.resources.run(kind, h["op"], target, h.get("args") or {}, body)
+        except ResourceError as exc:
+            await self._reply(slot, h["id"], {"outcome": "error", "error": str(exc), "request_id": rid})
+            return
+        except Exception as exc:  # noqa: BLE001
+            event(log, f"{kind} operation failed", logging.ERROR, request_id=rid, error=repr(exc))
+            await self._reply(slot, h["id"], {"outcome": "error", "error": f"internal error: {exc}",
+                                              "request_id": rid})
+            return
+        if kind == "queue":
+            self.sup.queue_wakeup.set()
+        await self._reply(slot, h["id"], dict(meta, outcome="ok", request_id=rid), data)
+
+    async def _service_call(self, slot: WorkerSlot, h: dict, body: bytes) -> None:
+        rid = h.get("request_id")
+        name = self.manifest.services.get(h.get("binding"))
+        target = self.sup.apps.get(name) if name else None
+        if name is None:
+            error = "unknown service binding"
+        elif target is None:
+            error = f"service {name!r} has no active deployment on this host"
+        elif name in self.sup.paused:
+            error = f"service {name!r} is activating a new version; try again"
+        else:
+            error = None
+        if error is not None:
+            await self._reply(slot, h["id"], {"outcome": "error", "error": error, "request_id": rid})
+            return
+        meta, rbody = await self.sup.forward(target, rid, h["request"], body, collect=True)
+        if meta.get("outcome") in ("worker_exit", "unavailable", "stream_error"):
+            await self._reply(slot, h["id"], {"outcome": "error", "error": f"service {name!r} is unavailable",
+                                              "request_id": rid})
+            return
+        await self._reply(slot, h["id"], {"outcome": "ok", "response": meta["response"], "request_id": rid}, rbody)
+
+    async def run_task(self, header: dict, body: bytes = b"", timeout: float | None = None) -> dict:
+        """Run a scheduled or queue handler on an HTTP worker and return its ``task_result``."""
+        slot = self.pick_worker()
+        if slot is None:
+            return {"outcome": "error", "error": "no HTTP worker is available"}
+        call_id = f"t{next(self.ids)}"
+        fut = asyncio.get_running_loop().create_future()
+        slot.pending[call_id] = fut
+        self.inflight += 1
+        self.drained.clear()
+        try:
+            slot.child.send(dict(header, t="task", id=call_id), body)
+            meta, _ = await asyncio.wait_for(fut, timeout)
+        except ConnectionError:
+            return {"outcome": "error", "error": "the HTTP worker is not available"}
+        except asyncio.TimeoutError:
+            return {"outcome": "error", "error": f"the handler did not finish within {timeout}s"}
+        finally:
+            slot.pending.pop(call_id, None)
+            self.inflight -= 1
+            if self.inflight == 0:
+                self.drained.set()
+        if meta.get("t") != "task_result":
+            return {"outcome": "error", "error": "the HTTP worker exited while running the handler"}
+        return meta
 
     # ------------------------------------------------------------ HTTP
 
@@ -289,6 +427,23 @@ class Deployment:
             return {"outcome": "unavailable"}, b""
         return await fut
 
+    async def open_websocket(self, rid: str, request_meta: dict) -> WebSocketSession | None:
+        slot = self.pick_worker()
+        if slot is None:
+            return None
+        call_id = f"w{next(self.ids)}"
+        session = WebSocketSession(call_id, slot.child.send, lambda: slot.sockets.pop(call_id, None))
+        slot.sockets[call_id] = session
+        try:
+            slot.child.send({"t": "ws_connect", "id": call_id, "request_id": rid, "request": request_meta})
+        except ConnectionError:
+            slot.sockets.pop(call_id, None)
+            return None
+        await session.ready
+        if not session.accepted:
+            slot.sockets.pop(call_id, None)
+        return session
+
     def ready(self) -> bool:
         workers_ok = any(w.child.alive for w in self.workers)
         objects_ok = not self.manifest.durable_objects or (self.scheduler is not None and self.scheduler.usable())
@@ -308,6 +463,9 @@ class Deployment:
 
     async def stop(self) -> None:
         self.closing = True
+        for w in self.workers:
+            for session in list(w.sockets.values()):
+                session.worker_gone(1001, "the application is restarting")
         await self.stop_executors()
         await asyncio.gather(*(w.child.shutdown() for w in self.workers), return_exceptions=True)
         await asyncio.gather(*(w.child.reaped.wait() for w in self.workers), return_exceptions=True)
@@ -321,6 +479,10 @@ class Deployment:
             "http_workers": [w.child.pid for w in self.workers if w.child.alive],
             "executors": [e.child.pid for e in (self.scheduler.executors if self.scheduler else []) if e.child.alive],
             "inflight_http": self.inflight,
+            "routes": list(self.manifest.routes),
+            "crons": list(self.manifest.crons),
+            "queues": sorted(self.manifest.queue_consumers),
+            "secrets": sorted(self.secrets),
         }
 
 
@@ -422,7 +584,8 @@ class ServeOptions:
     host: str = "127.0.0.1"
     port: int = 8787
     limits: Limits = field(default_factory=Limits)
-    dev_project: Path | None = None
+    dev_projects: list[Path] = field(default_factory=list)
+    reload: bool = True
     python: str = sys.executable
     on_ready: Callable[[str], None] | None = None
 
@@ -433,17 +596,31 @@ class Supervisor:
         self.limits = opts.limits
         self.limits.validate()
         self.data = DataDir(Path(opts.data_dir).resolve())
-        self.active: Deployment | None = None
-        self.paused = False
+        self.apps: dict[str, Deployment] = {}  # application name -> active deployment
+        self.paused: set[str] = set()  # applications activating a new version
+        self.dev_apps: dict[Path, str] = {}  # `hoshiko dev` project -> application name
         self.admitted = 0
         self.deploy_lock = asyncio.Lock()
         self.stopping = asyncio.Event()
+        self.queue_wakeup = asyncio.Event()
         self.server: asyncio.AbstractServer | None = None
         self.mgmt: asyncio.AbstractServer | None = None
         self.dir_lock: FileLock | None = None
         self.control: ControlDB | None = None
+        self.resources: ResourceStore | None = None
         self.dbservice = DbService(self)
         self.url = ""
+        self._bg: set[asyncio.Task] = set()
+
+    @property
+    def dev(self) -> bool:
+        return bool(self.opts.dev_projects)
+
+    def _spawn_bg(self, coro) -> asyncio.Task:
+        t = asyncio.create_task(coro)
+        self._bg.add(t)
+        t.add_done_callback(self._bg.discard)
+        return t
 
     # ------------------------------------------------------------ start-up
 
@@ -459,6 +636,7 @@ class Supervisor:
     async def _run_locked(self) -> None:
         check_data_dir(self.data)
         self.control = ControlDB(self.data.control_db)
+        self.resources = ResourceStore(self.data.root / "resources")
         self.runtime = runtime_path(self.data.root)
         self.liveness = Liveness()
         event(log, "supervisor starting", pid=os.getpid(), data_dir=str(self.data.root), target=target_name(),
@@ -468,16 +646,22 @@ class Supervisor:
             loop.add_signal_handler(sig, self.stopping.set)
         await self.dbservice.start()
         await self._start_management()
+        loops: list[asyncio.Task] = []
         try:
-            if self.opts.dev_project is not None:
-                await self.deploy_dev(self.opts.dev_project)
+            if self.dev:
+                for project in self.opts.dev_projects:
+                    await self.deploy_dev(project)
             else:
                 await self.recover()
             await self._start_http()
-            maintenance = asyncio.create_task(self._maintenance())
+            loops = [asyncio.create_task(self._forever(f)) for f in (self._maintenance, self._cron_loop,
+                                                                      self._queue_loop, self._alarm_loop)]
+            if self.dev and self.opts.reload:
+                loops.append(asyncio.create_task(self._forever(self._watch_dev)))
             await self.stopping.wait()
-            maintenance.cancel()
         finally:
+            for t in loops + list(self._bg):
+                t.cancel()
             await self.shutdown()
 
     async def _start_http(self) -> None:
@@ -487,39 +671,54 @@ class Supervisor:
         sock = self.server.sockets[0]
         host, port = sock.getsockname()[:2]
         self.url = f"http://{host}:{port}" if ":" not in host else f"http://[{host}]:{port}"
-        event(log, "listening", url=self.url, ready=self.is_ready())
+        event(log, "listening", url=self.url, ready=self.is_ready(), apps=sorted(self.apps))
         if self.opts.on_ready:
             self.opts.on_ready(self.url)
+
+    async def _forever(self, loop_fn) -> None:
+        """Run a background loop, restarting it (after logging) if it fails."""
+        while True:
+            try:
+                await loop_fn()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                event(log, f"background loop {loop_fn.__name__} failed; restarting", logging.ERROR,
+                      traceback=traceback.format_exc())
+                await asyncio.sleep(1)
 
     async def _maintenance(self) -> None:
         tick = 0
         while True:
             await asyncio.sleep(1)
             tick += 1
-            dep = self.active
-            if dep is None or dep.scheduler is None:
-                continue
-            dep.scheduler.evict_idle()
-            if tick % 30 == 0:
-                for e in dep.scheduler.executors:
-                    if e.idle and e.cached:
-                        with contextlib.suppress(ConnectionError):
-                            e.child.send({"t": "checkpoint"})
+            for dep in list(self.apps.values()):
+                if dep.scheduler is None:
+                    continue
+                dep.scheduler.evict_idle()
+                if tick % 30 == 0:
+                    for e in dep.scheduler.executors:
+                        if e.idle and e.cached:
+                            with contextlib.suppress(ConnectionError):
+                                e.child.send({"t": "checkpoint"})
 
     async def shutdown(self) -> None:
         event(log, "supervisor stopping")
         if self.server is not None:
             self.server.close()
-        self.paused = True
-        if self.active is not None:
+        self.paused.update(self.apps)
+        deps = list(self.apps.values())
+        if deps:
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(self.active.drain(), self.limits.drain_deadline)
-            await self.active.stop()
+                await asyncio.wait_for(asyncio.gather(*(d.drain() for d in deps)), self.limits.drain_deadline)
+            await asyncio.gather(*(d.stop() for d in deps), return_exceptions=True)
         await self.dbservice.stop()
         if self.mgmt is not None:
             self.mgmt.close()
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(self.data.management_socket)
+        if self.resources is not None:
+            self.resources.close()
         if self.control is not None:
             self.control.close()
         os.close(self.liveness.write_fd)
@@ -534,20 +733,47 @@ class Supervisor:
         python = meta["python"]
         migrations = {b: [Migration.from_wire(m) for m in ms] for b, ms in meta["migrations"].items()}
         return Deployment(self, app_id=info["app_id"], version=info["version"], kind=info["kind"],
-                          manifest=manifest, source_dir=source, python=python, migrations=migrations)
+                          manifest=manifest, source_dir=source, python=python, migrations=migrations,
+                          secrets=self._secrets_for(info["app_id"], manifest))
 
     async def recover(self) -> None:
-        info = self.control.active()
-        if info is None:
+        infos = self.control.active_all()
+        if not infos:
             event(log, "no active deployment; waiting for `hoshiko deploy`")
             return
-        if info["kind"] == "dev":
-            raise StorageError(f"{self.data.root} holds a `hoshiko dev` deployment; use `hoshiko dev` with it")
-        dep = self._load_deployment(info)
-        event(log, "recovering active deployment", version=dep.version, app=dep.manifest.name)
-        await dep.start()
-        await self._apply_migrations(dep)
-        self.active = dep
+        for info in infos:
+            if info["kind"] == "dev":
+                raise StorageError(f"{self.data.root} holds a `hoshiko dev` deployment; use `hoshiko dev` with it")
+        for info in infos:
+            dep = self._load_deployment(info)
+            event(log, "recovering active deployment", version=dep.version, app=dep.manifest.name)
+            await dep.start()
+            await self._apply_migrations(dep)
+            self.apps[dep.manifest.name] = dep
+
+    # ------------------------------------------------------------ secrets
+
+    def _secrets_for(self, app_id: str, manifest: Manifest, project: Path | None = None) -> dict[str, str]:
+        values = self.control.secrets(app_id)
+        if project is not None:
+            values.update(read_dev_vars(project / ".dev.vars"))
+        taken = manifest.binding_names() | set(manifest.vars)
+        for name in [n for n in values if n in taken]:
+            event(log, "secret ignored: it has the name of a binding or variable", logging.WARNING, secret=name)
+            del values[name]
+        return values
+
+    async def _reload_secrets(self, name: str) -> None:
+        """Restart an application's pools so a changed secret takes effect."""
+        dep = self.apps.get(name)
+        if dep is None:
+            return
+        if dep.kind == "dev":
+            project = next((p for p, n in self.dev_apps.items() if n == name), dep.source_dir)
+            await self.deploy_dev(project, reload=True)
+            return
+        cand = self._load_deployment({"app_id": dep.app_id, "version": dep.version, "kind": dep.kind})
+        await self.activate(cand, lambda m: None, same_version=True)
 
     # ------------------------------------------------------------ deployments
 
@@ -565,35 +791,42 @@ class Supervisor:
         tmp.write_text(json.dumps(meta, indent=2))
         os.replace(tmp, ddir / "deployment.json")
 
-    def _app_id_for(self, manifest: Manifest) -> str:
-        current = self.control.active()
-        if current is not None and current["name"] != manifest.name:
-            raise ManagementError(
-                f"this data directory serves application {current['name']!r}; "
-                f"cannot deploy {manifest.name!r} to it"
-            )
-        return self.control.application_id(manifest.name)
-
-    async def deploy_dev(self, project: Path) -> None:
-        project = project.resolve()
+    async def deploy_dev(self, project: Path, *, reload: bool = False) -> None:
+        project = Path(project).resolve()
         manifest = load_manifest(project)
-        app_id = self._app_id_for(manifest)
+        owner = next((p for p, n in self.dev_apps.items() if n == manifest.name), None)
+        if owner is not None and owner != project:
+            raise ManagementError(f"{owner} and {project} both define application {manifest.name!r}")
+        app_id = self.control.application_id(manifest.name)
         migrations = load_all_migrations(project, manifest)
         version = self.control.create_deployment(app_id, source_digest(project), manifest.to_dict(), "dev")
         self._write_meta(self.data.deployment_dir(app_id, version), manifest, project, sys.executable, migrations)
         dep = Deployment(self, app_id=app_id, version=version, kind="dev", manifest=manifest,
-                         source_dir=project, python=sys.executable, migrations=migrations)
+                         source_dir=project, python=sys.executable, migrations=migrations,
+                         secrets=self._secrets_for(app_id, manifest, project))
         try:
             await self.activate(dep, lambda m: None)
         except BaseException as exc:
             self.control.set_status(app_id, version, "failed", str(exc))
             raise
+        previous = self.dev_apps.get(project)
+        self.dev_apps[project] = manifest.name
+        if reload and previous is not None and previous != manifest.name:
+            # The project was renamed: retire the application it used to serve.
+            old = self.apps.pop(previous, None)
+            if old is not None:
+                self._spawn_bg(self._retire(old))
+
+    async def _retire(self, dep: Deployment) -> None:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(dep.drain(), self.limits.drain_deadline)
+        await dep.stop()
 
     async def deploy(self, project: Path, opts: dict, progress: Callable[[str], None]) -> dict:
         async with self.deploy_lock:
             project = Path(project).resolve()
             manifest = load_manifest(project)
-            app_id = self._app_id_for(manifest)
+            app_id = self.control.application_id(manifest.name)
             migrations = load_all_migrations(project, manifest)
             version = self.control.create_deployment(app_id, source_digest(project), manifest.to_dict(), "build")
             ddir = self.data.deployment_dir(app_id, version)
@@ -625,13 +858,14 @@ class Supervisor:
                 self.control.set_status(app_id, version, "failed", str(exc))
                 raise
             dep = Deployment(self, app_id=app_id, version=version, kind="build", manifest=manifest,
-                             source_dir=ddir / "src", python=python, migrations=migrations)
+                             source_dir=ddir / "src", python=python, migrations=migrations,
+                             secrets=self._secrets_for(app_id, manifest))
             try:
                 await self.activate(dep, progress)
             except BaseException as exc:
                 self.control.set_status(app_id, version, "failed", str(exc))
                 raise
-            return {"version": version, "app_id": app_id}
+            return {"version": version, "app_id": app_id, "name": manifest.name}
 
     async def _apply_migrations(self, dep: Deployment) -> list[str]:
         applied = []
@@ -646,17 +880,18 @@ class Supervisor:
                 applied.append(f"{spec.database_id}:{name}")
         return applied
 
-    async def activate(self, cand: Deployment, progress: Callable[[str], None]) -> None:
+    async def activate(self, cand: Deployment, progress: Callable[[str], None], *, same_version: bool = False) -> None:
+        name = cand.manifest.name
         progress("starting worker and executor pools")
         await cand.start()
-        old = self.active
+        old = self.apps.get(name)
         if old is not None:
             progress("pausing admissions and draining the previous deployment")
-            self.paused = True
+            self.paused.add(name)
             try:
                 await asyncio.wait_for(old.drain(), self.limits.drain_deadline)
             except asyncio.TimeoutError:
-                self.paused = False
+                self.paused.discard(name)
                 event(log, "activation failed: drain deadline exceeded", logging.ERROR,
                       version=cand.version, previous=old.version)
                 await cand.stop()
@@ -668,33 +903,231 @@ class Supervisor:
         try:
             progress("applying pending migrations")
             await self._apply_migrations(cand)
-            _fault("crash_before_switch", cand.version)
-            self.control.switch_active(cand.app_id, cand.version)
-            _fault("crash_after_switch", cand.version)
+            if not same_version:
+                _fault("crash_before_switch", cand.version)
+                self.control.switch_active(cand.app_id, cand.version)
+                _fault("crash_after_switch", cand.version)
         except BaseException as exc:
             event(log, "activation failed", logging.ERROR, version=cand.version, error=str(exc))
             if old is not None:
                 await old.start_executors()
-            self.paused = False
+            self.paused.discard(name)
             await cand.stop()
             raise
-        self.active = cand
-        self.paused = False
-        event(log, "deployment active", version=cand.version, app=cand.manifest.name)
+        self.apps[name] = cand
+        self.paused.discard(name)
+        event(log, "deployment active", version=cand.version, app=name)
         progress(f"version {cand.version} is active")
         if old is not None:
-            asyncio.create_task(old.stop())
+            self._spawn_bg(old.stop())
+        self.queue_wakeup.set()
+
+    # ------------------------------------------------------------ hot reload
+
+    async def _watch_dev(self) -> None:
+        """Poll the dev projects and redeploy one when its files change."""
+        snapshots = {p: await asyncio.to_thread(_snapshot, p, self.data.root) for p in list(self.dev_apps)}
+        while True:
+            await asyncio.sleep(0.5)
+            for project in list(self.dev_apps):
+                snap = await asyncio.to_thread(_snapshot, project, self.data.root)
+                if snap == snapshots.get(project):
+                    continue
+                await asyncio.sleep(0.2)  # let an editor finish writing
+                if await asyncio.to_thread(_snapshot, project, self.data.root) != snap:
+                    continue
+                snapshots[project] = snap
+                event(log, "change detected; reloading", app=self.dev_apps.get(project), project=str(project))
+                async with self.deploy_lock:
+                    try:
+                        await self.deploy_dev(project, reload=True)
+                    except Exception as exc:  # noqa: BLE001
+                        event(log, "reload failed; the previous version keeps serving", logging.ERROR,
+                              project=str(project), error=str(exc))
+
+    # ------------------------------------------------------------ cron triggers
+
+    async def _cron_loop(self) -> None:
+        parsed: dict[str, Cron] = {}
+        while True:
+            await asyncio.sleep(60 - time.time() % 60 + 0.01)
+            minute = int(time.time() // 60) * 60
+            when = datetime.fromtimestamp(minute, timezone.utc)
+            for name, dep in list(self.apps.items()):
+                if name in self.paused:
+                    continue
+                for expr in dep.manifest.crons:
+                    cron = parsed.get(expr) or parsed.setdefault(expr, parse_cron(expr))
+                    if cron.matches(when):
+                        self._spawn_bg(self.fire_scheduled(dep, expr, minute * 1000))
+
+    async def fire_scheduled(self, dep: Deployment, cron: str, scheduled_ms: int) -> dict:
+        rid = uuid.uuid4().hex
+        started = time.monotonic()
+        result = await dep.run_task({"kind": "scheduled", "cron": cron, "scheduled_time": scheduled_ms,
+                                     "request_id": rid})
+        event(log, "scheduled", logging.INFO if result["outcome"] == "ok" else logging.ERROR, request_id=rid,
+              app=dep.manifest.name, cron=cron, outcome=result["outcome"], **_error_field(result),
+              duration_ms=round((time.monotonic() - started) * 1000, 3))
+        return result
+
+    # ------------------------------------------------------------ queue consumers
+
+    async def _queue_loop(self) -> None:
+        running: dict[tuple[str, str], asyncio.Task] = {}
+        while True:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.queue_wakeup.wait(), 0.25)
+            self.queue_wakeup.clear()
+            for name, dep in list(self.apps.items()):
+                if name in self.paused:
+                    continue
+                for consumer in dep.manifest.queue_consumers.values():
+                    key = (name, consumer.queue)
+                    if key in running and not running[key].done():
+                        continue
+                    count, oldest = await asyncio.to_thread(self.resources.queue_oldest_ready, consumer.queue)
+                    if count == 0:
+                        continue
+                    if count < consumer.max_batch_size and time.time() - oldest < consumer.max_batch_timeout:
+                        continue
+                    running[key] = self._spawn_bg(self._deliver_batch(dep, consumer))
+
+    async def _deliver_batch(self, dep: Deployment, consumer) -> None:
+        lease = max(60.0, 4 * self.limits.invocation_deadline)
+        msgs = await asyncio.to_thread(self.resources.queue_lease, consumer.queue, consumer.max_batch_size, lease)
+        if not msgs:
+            return
+        rid = uuid.uuid4().hex
+        header = {
+            "kind": "queue",
+            "queue": consumer.queue,
+            "request_id": rid,
+            "messages": [{"id": m["id"], "size": len(m["body"]), "content_type": m["content_type"],
+                          "timestamp": m["timestamp"], "attempts": m["attempts"]} for m in msgs],
+        }
+        started = time.monotonic()
+        result = await dep.run_task(header, b"".join(m["body"] for m in msgs), timeout=lease)
+        decisions = result.get("decisions")
+        acked: list[str] = []
+        retried: dict[str, float] = {}
+        dead: dict[str, str | None] = {}
+        for m in msgs:
+            decision = decisions.get(m["id"]) if decisions is not None else -1.0
+            if decision is None:
+                acked.append(m["id"])
+            elif m["attempts"] > consumer.max_retries:
+                dead[m["id"]] = consumer.dead_letter_queue
+            else:
+                retried[m["id"]] = consumer.retry_delay if decision < 0 else float(decision)
+        await asyncio.to_thread(self.resources.queue_settle, acked, retried, dead)
+        event(log, "queue batch", logging.INFO if result["outcome"] == "ok" else logging.ERROR, request_id=rid,
+              app=dep.manifest.name, queue=consumer.queue, messages=len(msgs), acked=len(acked),
+              retried=len(retried), dead_lettered=len(dead), outcome=result["outcome"], **_error_field(result),
+              duration_ms=round((time.monotonic() - started) * 1000, 3))
+        self.queue_wakeup.set()
+
+    # ------------------------------------------------------------ Durable Object alarms
+
+    async def _alarm_loop(self) -> None:
+        firing: dict[tuple[str, str], asyncio.Task] = {}
+        while True:
+            await asyncio.sleep(0.25)
+            now_ms = int(time.time() * 1000)
+            for name, dep in list(self.apps.items()):
+                if name in self.paused or dep.scheduler is None:
+                    continue
+                for alarm in self.control.due_alarms(dep.app_id, now_ms):
+                    key = (dep.app_id, alarm["key"])
+                    if key in firing and not firing[key].done():
+                        continue
+                    firing[key] = self._spawn_bg(self._fire_alarm(dep, alarm))
+
+    async def _fire_alarm(self, dep: Deployment, alarm: dict) -> None:
+        spec = next((s for s in dep.manifest.durable_objects.values() if s.namespace_id == alarm["namespace_id"]),
+                    None)
+        if spec is None:
+            # The namespace is no longer bound; keep the alarm for a later deployment.
+            self.control.reschedule_alarm(dep.app_id, alarm["key"], int(time.time() * 1000) + 60_000,
+                                          alarm["attempts"])
+            return
+        rid = uuid.uuid4().hex
+        meta, _ = await dep.invoke_object(spec, alarm["name"], {"kind": "alarm", "retry_count": alarm["attempts"]},
+                                          b"", rid, kind="alarm")
+        if meta.get("skipped"):
+            # The object moved or deleted its alarm since it was indexed.
+            self.control.set_alarm(dep.app_id, alarm["key"], spec.namespace_id, alarm["name"], meta.get("alarm"))
+            return
+        if meta.get("outcome") == "committed":
+            event(log, "alarm", request_id=rid, app=dep.manifest.name, namespace=spec.namespace_id,
+                  object=alarm["key"][:16], outcome="ok")
+            return
+        attempts = alarm["attempts"] + 1
+        event(log, "alarm failed", logging.ERROR, request_id=rid, app=dep.manifest.name,
+              namespace=spec.namespace_id, object=alarm["key"][:16], outcome=meta.get("outcome"),
+              error=meta.get("error"), attempts=attempts)
+        if attempts >= 6:
+            self.control.set_alarm(dep.app_id, alarm["key"], spec.namespace_id, alarm["name"], None)
+            return
+        backoff = min(2 ** attempts, 60) * 1000
+        self.control.reschedule_alarm(dep.app_id, alarm["key"], int(time.time() * 1000) + backoff, attempts)
 
     # ------------------------------------------------------------ HTTP
 
     def is_ready(self) -> bool:
         return (
-            self.active is not None
+            bool(self.apps)
             and not self.paused
-            and self.active.ready()
+            and all(d.ready() for d in self.apps.values())
             and self.dbservice.child is not None
             and self.dbservice.child.alive
         )
+
+    def route(self, host: str | None) -> Deployment | None:
+        """Pick the application for a request's host name."""
+        apps = list(self.apps.values())
+        if len(apps) <= 1:
+            return apps[0] if apps else None
+        host = (host or "").lower().rstrip(".")
+        for d in apps:
+            if host in d.manifest.routes:
+                return d
+        best: tuple[int, Deployment] | None = None
+        for d in apps:
+            for r in d.manifest.routes:
+                if r.startswith("*.") and host.endswith(r[1:]) and (best is None or len(r) > best[0]):
+                    best = (len(r), d)
+        if best is not None:
+            return best[1]
+        return next((d for d in apps if not d.manifest.routes or "*" in d.manifest.routes), None)
+
+    async def forward(self, dep: Deployment, rid: str, request_meta: dict, body: bytes,
+                      collect: bool = False) -> tuple[dict, bytes]:
+        dep.inflight += 1
+        dep.drained.clear()
+        try:
+            meta, data = await dep.handle_http(rid, request_meta, body)
+            if collect and meta.get("stream"):
+                chunks, size = [], 0
+                while True:
+                    kind, chunk = await meta["stream"].get()
+                    if kind != "chunk":
+                        break
+                    size += len(chunk)
+                    if size > self.limits.max_response_body:
+                        meta["cancel"]()
+                        kind = "error"
+                        break
+                    chunks.append(chunk)
+                if kind != "end":
+                    return {"outcome": "stream_error"}, b""
+                meta = {k: v for k, v in meta.items() if k not in ("stream", "cancel")}
+                data = b"".join(chunks)
+            return meta, data
+        finally:
+            dep.inflight -= 1
+            if dep.inflight == 0:
+                dep.drained.set()
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         sockname = writer.get_extra_info("sockname")
@@ -709,9 +1142,7 @@ class Supervisor:
                     break
                 if req is None:
                     break
-                data, keep_alive = await self._dispatch(req)
-                writer.write(data)
-                await writer.drain()
+                keep_alive = await self._dispatch(req, reader, writer)
                 if not keep_alive:
                     break
         except (ConnectionError, asyncio.IncompleteReadError, OSError):
@@ -720,20 +1151,28 @@ class Supervisor:
             with contextlib.suppress(Exception):
                 writer.close()
 
-    async def _dispatch(self, req) -> tuple[bytes, bool]:
+    async def _dispatch(self, req, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
+        """Serve one request; returns whether the connection stays open."""
         rid = uuid.uuid4().hex
         extra = [("hoshiko-request-id", rid)]
-        dep = self.active
+
+        async def reply(status: int, text: str, more: list | None = None) -> bool:
+            writer.write(simple_response(status, text, keep_alive=req.keep_alive, extra=extra + (more or [])))
+            await writer.drain()
+            return req.keep_alive
+
+        dep = self.route(urlsplit(req.url).hostname)
         if dep is None:
-            return simple_response(503, "No active deployment", keep_alive=req.keep_alive,
-                                   extra=extra + [("retry-after", "1")]), req.keep_alive
-        if self.paused:
-            return simple_response(503, "Deployment activation in progress", keep_alive=req.keep_alive,
-                                   extra=extra + [("retry-after", "1")]), req.keep_alive
+            if not self.apps:
+                return await reply(503, "No active deployment", [("retry-after", "1")])
+            return await reply(404, "No application is routed for this host name")
+        if dep.manifest.name in self.paused:
+            return await reply(503, "Deployment activation in progress", [("retry-after", "1")])
         if self.admitted >= self.limits.max_admitted_http:
             event(log, "http admission rejected", logging.WARNING, request_id=rid, admitted=self.admitted)
-            return simple_response(503, "Server overloaded", keep_alive=req.keep_alive,
-                                   extra=extra + [("retry-after", "1")]), req.keep_alive
+            return await reply(503, "Server overloaded", [("retry-after", "1")])
+        if is_websocket_upgrade(req):
+            return await self._websocket(dep, req, rid, reader, writer)
         started = time.monotonic()
         self.admitted += 1
         dep.inflight += 1
@@ -742,22 +1181,93 @@ class Supervisor:
             meta, body = await dep.handle_http(
                 rid, {"method": req.method, "url": req.url, "headers": req.headers}, req.body
             )
+            outcome = meta.get("outcome")
+            if outcome in ("worker_exit", "unavailable"):
+                status = 502 if outcome == "worker_exit" else 503
+                event(log, "http request failed", logging.ERROR, request_id=rid, outcome=outcome,
+                      version=dep.version)
+                return await reply(status, "HTTP worker unavailable")
+            response = meta["response"]
+            headers = [tuple(h) for h in response["headers"]] + extra
+            head = req.method == "HEAD"
+            if meta.get("stream"):
+                keep_alive = await self._write_stream(dep, meta, response["status"], headers, req, writer)
+            else:
+                writer.write(encode_response(response["status"], headers, body, keep_alive=req.keep_alive,
+                                             head=head))
+                await writer.drain()
+                keep_alive = req.keep_alive
+            event(log, "http request", request_id=rid, version=dep.version, app=dep.manifest.name,
+                  method=req.method, path=urlsplit(req.url).path, status=response["status"],
+                  duration_ms=round((time.monotonic() - started) * 1000, 3))
+            return keep_alive
         finally:
             self.admitted -= 1
             dep.inflight -= 1
             if dep.inflight == 0:
                 dep.drained.set()
-        outcome = meta.get("outcome")
-        if outcome in ("worker_exit", "unavailable"):
-            status = 502 if outcome == "worker_exit" else 503
-            event(log, "http request failed", logging.ERROR, request_id=rid, outcome=outcome, version=dep.version)
-            return simple_response(status, "HTTP worker unavailable", keep_alive=req.keep_alive, extra=extra), req.keep_alive
-        response = meta["response"]
-        event(log, "http request", request_id=rid, version=dep.version, method=req.method,
-              status=response["status"], duration_ms=round((time.monotonic() - started) * 1000, 3))
-        headers = [tuple(h) for h in response["headers"]] + extra
-        return encode_response(response["status"], headers, body, keep_alive=req.keep_alive,
-                               head=req.method == "HEAD"), req.keep_alive
+
+    async def _write_stream(self, dep: Deployment, meta: dict, status: int, headers: list, req,
+                            writer: asyncio.StreamWriter) -> bool:
+        """Relay a streamed response with chunked transfer encoding."""
+        stream: asyncio.Queue = meta["stream"]
+        headers = [(k, v) for k, v in headers if k.lower() not in HOP_BY_HOP]
+        head = req.method == "HEAD"
+        if not head:
+            headers.append(("transfer-encoding", "chunked"))
+        writer.write(encode_head(status, headers, keep_alive=req.keep_alive))
+        ok = True
+        try:
+            while True:
+                kind, data = await stream.get()
+                if kind == "chunk":
+                    if data and not head:
+                        writer.write(b"%x\r\n%s\r\n" % (len(data), data))
+                        await writer.drain()
+                    continue
+                ok = kind == "end"
+                break
+        except (ConnectionError, OSError):
+            meta["cancel"]()
+            raise
+        if not head:
+            if not ok:
+                # Abort without the terminating chunk so the client sees a truncated body.
+                return False
+            writer.write(b"0\r\n\r\n")
+        await writer.drain()
+        return req.keep_alive
+
+    async def _websocket(self, dep: Deployment, req, rid: str, reader, writer) -> bool:
+        """Accept a WebSocket upgrade if the application does, then relay frames both ways."""
+        try:
+            accept = websocket_accept_key(req)
+        except ValueError as exc:
+            writer.write(simple_response(400, str(exc), extra=[("hoshiko-request-id", rid)]))
+            await writer.drain()
+            return False
+        session = await dep.open_websocket(rid, {"method": req.method, "url": req.url, "headers": req.headers})
+        if session is None:
+            writer.write(simple_response(503, "HTTP worker unavailable", extra=[("hoshiko-request-id", rid)]))
+            await writer.drain()
+            return False
+        if not session.accepted:
+            response = session.response or {"status": 403, "headers": []}
+            headers = [tuple(h) for h in response["headers"]] + [("hoshiko-request-id", rid)]
+            writer.write(encode_response(response["status"], headers, session.response_body, keep_alive=False))
+            await writer.drain()
+            return False
+        headers = [("upgrade", "websocket"), ("connection", "Upgrade"), ("sec-websocket-accept", accept),
+                   ("hoshiko-request-id", rid)]
+        if session.subprotocol:
+            headers.append(("sec-websocket-protocol", session.subprotocol))
+        headers += [tuple(h) for h in session.extra_headers]
+        writer.write(encode_head(101, headers, keep_alive=True))
+        await writer.drain()
+        event(log, "websocket opened", request_id=rid, app=dep.manifest.name, version=dep.version)
+        await session.relay(reader, writer, self.limits.max_request_body)
+        event(log, "websocket closed", request_id=rid, app=dep.manifest.name, code=session.close_code)
+        return False
 
     # ------------------------------------------------------------ management
 
@@ -782,6 +1292,9 @@ class Supervisor:
             if frame is None:
                 return
             req, _ = frame
+            if req.get("op") == "tail":
+                await self._tail(req, reader, writer)
+                return
 
             def progress(msg: str) -> None:
                 proto.write_frame(writer, {"t": "progress", "msg": msg})
@@ -802,37 +1315,132 @@ class Supervisor:
             with contextlib.suppress(Exception):
                 writer.close()
 
+    async def _tail(self, req: dict, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Stream log entries to `hoshiko tail` until it disconnects."""
+        app = self._require_active(req["app"]).manifest.name if req.get("app") else None
+        queue = log_subscribe()
+        proto.write_frame(writer, {"t": "reply", "ok": True, "result": {"tailing": True}})
+        await writer.drain()
+        closed = asyncio.create_task(reader.read())
+        try:
+            while True:
+                getter = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait({getter, closed}, return_when=asyncio.FIRST_COMPLETED)
+                if closed in done:
+                    getter.cancel()
+                    return
+                entry = getter.result()
+                if app is not None and entry.get("app", app) != app:
+                    continue
+                proto.write_frame(writer, {"t": "log", "entry": entry})
+                await writer.drain()
+        finally:
+            closed.cancel()
+            log_unsubscribe(queue)
+
     async def _mgmt_op(self, req: dict, progress) -> dict:
         op = req.get("op")
         if op == "health":
             return {"live": True, "ready": self.is_ready()}
         if op == "status":
+            apps = [d.describe() for d in self.apps.values()]
             return {
                 "ready": self.is_ready(),
                 "url": self.url,
                 "target": target_name(),
-                "active": self.active.describe() if self.active else None,
+                "active": apps[0] if len(apps) == 1 else None,
+                "apps": apps,
                 "deployments": [
-                    d for app_id, _ in self.control.applications() for d in self.control.deployments(app_id)
+                    dict(d, app=name) for app_id, name in self.control.applications()
+                    for d in self.control.deployments(app_id)
                 ],
+                "queues": await asyncio.to_thread(self.resources.queue_depths),
             }
         if op == "deploy":
-            if self.opts.dev_project is not None:
+            if self.dev:
                 raise ManagementError("`hoshiko dev` serves the local project; use `hoshiko serve` for deployments")
             return await self.deploy(Path(req["project"]), req, progress)
         if op in ("backup_object", "restore_object"):
             return await self._object_maintenance(op, req)
         if op in ("backup_database", "restore_database"):
             return await self._database_maintenance(op, req)
+        if op == "trigger_scheduled":
+            dep = self._require_active(req.get("app"))
+            cron = req.get("cron") or (dep.manifest.crons[0] if dep.manifest.crons else "* * * * *")
+            parse_cron(cron)
+            result = await self.fire_scheduled(dep, cron, int(time.time() * 1000))
+            if result["outcome"] != "ok":
+                raise ManagementError(result.get("error") or "the scheduled handler failed")
+            return {"app": dep.manifest.name, "cron": cron}
+        if op == "db_execute":
+            return await self._db_execute(req)
+        if op in ("secret_put", "secret_delete", "secret_list"):
+            return await self._secret_op(op, req)
         raise ManagementError(f"unknown operation {op!r}")
 
     def _require_active(self, app: str | None) -> Deployment:
-        dep = self.active
-        if dep is None:
+        if app:
+            for dep in self.apps.values():
+                if app in (dep.manifest.name, dep.app_id):
+                    return dep
+            raise ManagementError(f"application {app!r} is not active in this data directory")
+        if not self.apps:
             raise ManagementError("there is no active deployment")
-        if app and app not in (dep.manifest.name, dep.app_id):
-            raise ManagementError(f"application {app!r} is not served by this data directory")
-        return dep
+        if len(self.apps) > 1:
+            raise ManagementError(f"several applications are active ({', '.join(sorted(self.apps))}); pass --app")
+        return next(iter(self.apps.values()))
+
+    async def _db_execute(self, req: dict) -> dict:
+        dep = self._require_active(req.get("app"))
+        ref = req["database"]
+        spec = dep.manifest.databases.get(ref) or next(
+            (s for s in dep.manifest.databases.values() if s.database_id == ref), None)
+        if spec is None:
+            raise ManagementError(f"{dep.manifest.name} has no database binding or ID {ref!r}")
+        try:
+            parts = split_statements(req["sql"])
+        except MigrationError as exc:
+            raise ManagementError(str(exc)) from None
+        if not parts:
+            raise ManagementError("no SQL statements to run")
+        meta, _ = await self.dbservice.call({
+            "t": "query", "app_id": dep.app_id, "database_id": spec.database_id, "op": "batch",
+            "statements": [{"sql": p, "params": []} for p in parts],
+        })
+        if meta.get("outcome") != "committed":
+            raise ManagementError(meta.get("error") or meta.get("outcome"))
+        event(log, "d1 execute", app=dep.manifest.name, database=spec.database_id, statements=len(parts))
+        return {"database_id": spec.database_id, "results": meta["result"]["results"]}
+
+    async def _secret_op(self, op: str, req: dict) -> dict:
+        name = req.get("app")
+        dep = self._require_active(name) if (not name or name in self.apps) else None
+        app_name = dep.manifest.name if dep is not None else name
+        app_id = dep.app_id if dep is not None else self.control.application_id(app_name)
+        if op == "secret_list":
+            return {"app": app_name, "secrets": sorted(self.control.secrets(app_id))}
+        secret = req.get("name") or ""
+        if not SECRET_NAME.match(secret):
+            raise ManagementError("secret names are letters, digits and underscores, not starting with a digit")
+        if dep is not None and (secret in dep.manifest.binding_names() or secret in dep.manifest.vars):
+            raise ManagementError(f"{secret!r} is already a binding or variable of {app_name}")
+        async with self.deploy_lock:
+            if op == "secret_put":
+                value = req.get("value")
+                if not isinstance(value, str) or len(value.encode()) > 5 * 1024:
+                    raise ManagementError("secret values are text of at most 5 KiB")
+                self.control.put_secret(app_id, secret, value)
+                changed = True
+            else:
+                changed = self.control.delete_secret(app_id, secret)
+                if not changed:
+                    raise ManagementError(f"{app_name} has no secret {secret!r}")
+            event(log, f"secret {'stored' if op == 'secret_put' else 'deleted'}", app=app_name, secret=secret)
+            if changed and dep is not None:
+                progress_note = "restarting the application so the change takes effect"
+                event(log, progress_note, app=app_name)
+                await self._reload_secrets(app_name)
+        return {"app": app_name, "name": secret, "reloaded": dep is not None}
 
     async def _object_maintenance(self, op: str, req: dict) -> dict:
         dep = self._require_active(req.get("app"))
@@ -1002,8 +1610,55 @@ def _fsync_path(p: Path) -> None:
         os.close(fd)
 
 
+def _error_field(result: dict) -> dict:
+    return {"error": result["error"]} if result.get("error") else {}
+
+
+def read_dev_vars(path: Path) -> dict[str, str]:
+    """Parse a ``.dev.vars`` file: ``NAME=value`` lines, ``#`` comments, optional quotes."""
+    values: dict[str, str] = {}
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return values
+    for number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        name, sep, value = line.partition("=")
+        name, value = name.strip(), value.strip()
+        if not sep or not SECRET_NAME.match(name):
+            raise ManifestError(f"{path}:{number}: expected NAME=value")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            quote, value = value[0], value[1:-1]
+            if quote == '"':
+                value = value.replace("\\n", "\n").replace('\\"', '"')
+        values[name] = value
+    return values
+
+
+def _snapshot(project: Path, data_root: Path) -> dict[str, tuple[int, int]]:
+    """File modification times under a dev project, for hot reload."""
+    snap: dict[str, tuple[int, int]] = {}
+    for root, dirs, files in os.walk(project):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _SKIP_DIRS
+                   and Path(root, d).resolve() != data_root]
+        for name in files:
+            if name.endswith((".pyc", ".pyo", ".swp", "~")) or name.startswith(".#"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            snap[path] = (st.st_mtime_ns, st.st_size)
+    return snap
+
+
 def run_supervisor(opts: ServeOptions) -> int:
-    configure_logging(f"supervisor[{os.getpid()}]")
+    configure_logging(f"supervisor[{os.getpid()}]", tail=True)
     sup = Supervisor(opts)
     try:
         asyncio.run(sup.run())

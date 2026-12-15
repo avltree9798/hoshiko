@@ -84,8 +84,9 @@ class Counter(DurableObject):
 | `hoshiko.get_env()` | The current `env` from anywhere in the process (for frameworks that do not pass it along). |
 | `hoshiko.storage_path(*parts)` | The application's persistent directory (`HOSHIKO_STORAGE_DIR`), shared by versions. Use it for files; the deployment's source copy is replaced on upgrade. |
 
-An ASGI app receives the env in `scope["extensions"]["hoshiko"]["env"]` as well. Responses are buffered and
-subject to the response body limit; WebSockets and streaming are not part of v1.
+An ASGI app receives the env in `scope["extensions"]["hoshiko"]["env"]` as well. Buffered responses are
+subject to the response body limit; `Response.stream(...)` (or an ASGI body sent with `more_body`) streams
+instead, and ASGI `websocket` scopes are supported.
 
 Hoshiko owns every transaction. `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT` (use `ctx.sql.transaction()`),
 `ATTACH`/`DETACH`, state-changing pragmas (other than `user_version`), `load_extension` and Hoshiko's
@@ -135,6 +136,77 @@ response → announce *committing* → `COMMIT` → reply.
 Use a request ID stored in the same transaction if you need retry-safe writes. Filesystem, subprocess and
 outbound HTTP effects are outside these guarantees. Shared database calls follow the same rules.
 
+## Development features
+
+### Bindings and events
+
+```toml
+routes = ["shop.example.com", "*.shop.example.com"]   # host routing when several apps share a host
+
+[triggers]
+crons = ["*/5 * * * *", "@daily"]                      # UTC; calls scheduled(event, env, ctx)
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "cache-v1"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "files-v1"
+
+[[queues.producers]]
+binding = "JOBS"
+queue = "jobs"
+
+[[queues.consumers]]
+queue = "jobs"                 # calls queue(batch, env, ctx)
+max_batch_size = 10
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "jobs-dead"
+
+[[services]]
+binding = "AUTH"
+service = "auth"               # another application on this host
+```
+
+| Interface | Behaviour |
+|---|---|
+| `await env.CACHE.get(key, type="text"/"json"/"bytes")`, `.get_with_metadata`, `.put(key, value, expiration_ttl=, metadata=)`, `.delete`, `.list(prefix=, cursor=)` | Key-value store (TTL at least 60 s). |
+| `await env.FILES.put(key, data, http_metadata=, custom_metadata=)`, `.get(key, range=)`, `.head`, `.delete`, `.list(prefix=, delimiter=)` | Object storage; `get` returns an `R2ObjectBody` (`.bytes()`, `.text()`, `.json()`, `.write_http_metadata(headers)`). |
+| `await env.JOBS.send(body)`, `.send_batch([...], delay_seconds=)` | Durable queue. In `queue(batch, env)`, call `message.ack()` / `message.retry(delay_seconds=)`; unacknowledged messages are acked when the handler returns and retried when it raises. |
+| `async def scheduled(event, env, ctx)` | `event.cron`, `event.scheduled_time` (ms), `ctx.wait_until(coro)`. |
+| `await env.AUTH.fetch(request)` | Calls the `auth` application in-process, without the network. |
+| `self.ctx.storage.set_alarm(ms_or_datetime)`, `get_alarm()`, `delete_alarm()` | Durable Object alarms; `def alarm(self, info)` runs in a transaction and retries with backoff (up to 6 attempts). |
+| `Response.stream(async_iterable)` | Chunked response, for server-sent events and large bodies. |
+| `return hoshiko.websocket(handler)` | Accept a WebSocket upgrade; `async def handler(ws)`: `async for msg in ws`, `await ws.send(...)`, `await ws.close()`. |
+
+### Tooling
+
+```sh
+hoshiko dev app-a app-b                      # several apps on one port; reloads on file changes (--no-reload)
+hoshiko trigger scheduled [--cron EXPR]      # run the scheduled handler now
+hoshiko d1 execute DB --command "SELECT ..." # or --file schema.sql; --json for raw results
+hoshiko tail [--search TEXT] [--status 500]  # live logs from the running server
+echo -n value | hoshiko secret put API_KEY   # also: secret list, secret delete
+```
+
+These commands default to `--data-dir ./.hoshiko` (the `hoshiko dev` directory) and take `--app` when
+several applications are active. Secrets are bound on `env` like vars and restart the application when
+changed; they are stored in the control database (keep the data directory private). In `hoshiko dev`, a
+`.dev.vars` file (`NAME=value` lines) adds local secrets.
+
+`hoshiko.testing.DevServer` runs a project under `hoshiko dev` for tests, and pytest gets a
+`hoshiko_dev` fixture automatically:
+
+```python
+def test_home(hoshiko_dev):
+    server = hoshiko_dev("path/to/project")
+    assert server.get("/").status == 200
+    server.trigger_scheduled()
+    assert server.execute_sql("DB", "SELECT count(*) AS n FROM jobs")[0]["rows"] == [{"n": 1}]
+```
+
 ## Operating
 
 ```sh
@@ -162,7 +234,8 @@ and then activates:
 5. route to the new pools.
 
 A crash before the switch recovers the old version and after it the new one. A failed build, import or
-migration leaves the current deployment serving. One data directory serves one application.
+migration leaves the current deployment serving. A data directory can serve several applications
+(each deployed separately); requests are routed by `routes`, and an app without routes takes the rest.
 
 Migrations are `NNNN_description.sql` files. Each database's pending files apply in one transaction
 with its checksummed ledger. Editing an applied file fails validation. A database ahead of the code (a
