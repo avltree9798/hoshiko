@@ -46,8 +46,8 @@ jobs:
     name: kitsune + pyloquent (ubuntu-24.04)
     runs-on: ubuntu-24.04
     env:
-      PYLOQUENT_REF: claude/hoshiko-support
-      KITSUNE_REF: claude/hoshiko-support
+      PYLOQUENT_REF: master
+      KITSUNE_REF: main
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
