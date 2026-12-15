@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.target }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Latest runners for each release target.
+          - { target: linux-amd64, os: ubuntu-24.04 }
+          - { target: linux-arm64, os: ubuntu-24.04-arm }
+          - { target: darwin-arm64, os: macos-15 }
+          - { target: darwin-amd64, os: macos-15-intel }
+          # Declared minimum platform versions.
+          - { target: linux-amd64, os: ubuntu-22.04 }
+          - { target: linux-arm64, os: ubuntu-22.04-arm }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Platform report
+        run: |
+          python - <<'PY'
+          import platform, sqlite3, sys
+          from hoshiko._build import target_name
+          print("target", target_name(), "expected", "${{ matrix.target }}")
+          assert target_name() == "${{ matrix.target }}"
+          print("python", sys.version)
+          print("sqlite", sqlite3.sqlite_version)
+          print("libc", platform.libc_ver(), "mac", platform.mac_ver()[0])
+          PY
+      - name: Test
+        run: python -m pytest -q -p no:cacheprovider
+
+  frameworks:
+    # Kitsune (the default framework) and Pyloquent on Hoshiko, end to end.
+    name: kitsune + pyloquent (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    env:
+      PYLOQUENT_REF: master
+      KITSUNE_REF: main
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: |
+          python -m pip install -e ".[test]"
+          python -m pip install "kitsune-framework @ git+https://github.com/avltree9798/kitsune@${KITSUNE_REF}"
+          python -m pip install --force-reinstall --no-deps "pyloquent @ git+https://github.com/avltree9798/pyloquent@${PYLOQUENT_REF}"
+      - name: Test (fails if the Kitsune test is skipped)
+        run: |
+          set -o pipefail
+          python -m pytest -q -p no:cacheprovider -rs tests/test_frameworks.py | tee out.txt
+          ! grep -qi skipped out.txt

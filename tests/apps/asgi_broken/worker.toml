@@ -1,0 +1,11 @@
+name = "asgi-broken"
+entrypoint = "app:app"
+interface = "asgi"
+python = "3.13"
+
+[vars]
+GREETING = "hi"
+
+[durable_objects.counters]
+class = "app:Counter"
+namespace_id = "counters-v1"
