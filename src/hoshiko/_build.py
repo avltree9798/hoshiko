@@ -130,7 +130,15 @@ async def validate(python: str, runtime: Path, source_dir: Path, manifest: Manif
     env[CONFIG_ENV] = json.dumps({"source_dir": str(source_dir), "manifest": manifest.to_dict()})
     code, out = await _run([python, "-m", "hoshiko._validate"], env=env, cwd=str(source_dir))
     if code:
-        raise BuildError(f"validation failed in the deployment interpreter:\n{out[-6000:]}")
+        message = f"validation failed in the deployment interpreter:\n{out[-6000:]}"
+        if "ModuleNotFoundError" in out:
+            message += (
+                f"\nA deployment only has the packages in {LOCK_NAME}; the interpreter that runs "
+                "`hoshiko dev` is not used. Add the missing packages to the lock, for example:\n"
+                f"  uv pip compile requirements.txt --universal --python-version 3.13 "
+                f"--generate-hashes -o {LOCK_NAME}"
+            )
+        raise BuildError(message)
 
 
 def load_all_migrations(project: Path, manifest: Manifest) -> dict[str, list[Migration]]:

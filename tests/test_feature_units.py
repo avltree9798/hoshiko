@@ -338,3 +338,21 @@ def test_management_command_without_server_explains_how_to_start_one(tmp_path):
     message = str(excinfo.value)
     assert "hoshiko serve --data-dir" in message
     assert "hoshiko dev" in message
+
+
+def test_validation_explains_missing_packages(tmp_path):
+    import sys
+    from pathlib import Path
+
+    import hoshiko
+    from hoshiko._build import BuildError, validate
+    from hoshiko._manifest import load_manifest
+
+    (tmp_path / "hoshi.toml").write_text('name = "missing"\nentrypoint = "app:App"\n')
+    (tmp_path / "app.py").write_text("import not_a_locked_package\n")
+    runtime = Path(hoshiko.__file__).resolve().parent.parent
+    with pytest.raises(BuildError) as excinfo:
+        asyncio.run(validate(sys.executable, runtime, tmp_path, load_manifest(tmp_path)))
+    message = str(excinfo.value)
+    assert "not_a_locked_package" in message
+    assert "requirements.lock" in message and "uv pip compile" in message

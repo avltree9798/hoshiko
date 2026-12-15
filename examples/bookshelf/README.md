@@ -17,7 +17,7 @@ with `hoshiko new bookshelf` and then given:
 ## Run it
 
 ```sh
-pip install hoshiko "kitsune-framework>=0.2.0"     # Kitsune brings Pyloquent 0.7+
+pip install hoshiko "kitsune-framework>=0.3.0"     # Kitsune brings Pyloquent 0.7+
 cd examples/bookshelf
 hoshiko dev                                       # http://127.0.0.1:8787, reloads on changes
 ```
@@ -32,6 +32,18 @@ curl -X POST localhost:8787/api/shelves/ann -H 'content-type: application/json' 
 hoshiko trigger scheduled                             # run the nightly job now
 curl localhost:8787/api/top
 hoshiko d1 execute DB --command "SELECT title, reads FROM books"
+```
+
+## Deploy it to a server
+
+`hoshiko dev` uses the packages in your current environment, but a deployment gets a fresh virtual
+environment with only what `requirements.lock` lists. Generate the lock once (and again whenever
+`requirements.txt` changes), then deploy into a running `hoshiko serve`:
+
+```sh
+uv pip compile requirements.txt --universal --python-version 3.13 --generate-hashes -o requirements.lock
+hoshiko serve --data-dir ~/hoshiko-server                    # terminal 1
+hoshiko deploy . --data-dir ~/hoshiko-server                 # terminal 2
 ```
 
 ## Change the schema
