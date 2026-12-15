@@ -101,6 +101,38 @@ class Counter(Kura):
         return Response.json({"value": value})
 ```
 
+### Vars and secrets
+
+An application's configuration comes from two places, and both are read the same way: as attributes of
+`env` (`env.GREETING`, `env.API_KEY`), or `hoshiko.get_env()` from code that isn't handed `env`.
+
+| | Where it lives | Use it for |
+|---|---|---|
+| **Vars** | `[vars]` in `hoshi.toml`, deployed with the code | Non-sensitive settings: names, feature flags, URLs. |
+| **Secrets** | The server's control database, set with `hoshiko secret` | Keys, passwords, tokens: anything that must not be in the repository. |
+
+```sh
+# on the server (secrets belong to the app name, so they can be set before its first deploy)
+echo -n "sk_live_..." | hoshiko secret put API_KEY --app shop --data-dir /srv/hoshiko
+hoshiko secret put DB_PASSWORD --app shop --data-dir /srv/hoshiko     # prompts, nothing echoed
+hoshiko secret list   --app shop --data-dir /srv/hoshiko              # names only; values are never shown
+hoshiko secret delete API_KEY --app shop --data-dir /srv/hoshiko
+```
+
+- Values are text. A var's number or boolean becomes a string (`true`, `42`).
+- Secrets persist across deploys. Changing one restarts that app's processes so the new value takes
+  effect; other apps keep serving.
+- A secret can't share a name with a binding or a var (`hoshiko secret put` refuses; one that becomes a
+  clash after a deploy is ignored with a warning).
+- Locally, `hoshiko dev` also reads a `.dev.vars` file in the project (`NAME=value` lines, `#` comments,
+  optional quotes) and gives its values precedence over stored secrets. Keep it out of version control;
+  the notes example ships a `.dev.vars.example`.
+- Hoshiko does not put vars or secrets in `os.environ`, so one application's secrets never reach another
+  or a subprocess by accident. Kitsune reads them for its `env()` helper: set `APP_KEY` as a secret
+  (`python shokunin key:generate --show | hoshiko secret put APP_KEY --app NAME`) instead of deploying a `.env`.
+- Secrets are stored unencrypted in the data directory's control database, like the application data
+  itself, so keep the data directory private (`0700`, owned by the service user).
+
 ### SDK
 
 | Interface | Behaviour |
@@ -153,6 +185,8 @@ class Board(Kura):
 ```
 
 - Kitsune's `storage/` (logs, sessions, caches, uploads) maps to `hoshiko.storage_path()`.
+- Kitsune's `env()` sees the app's vars and secrets, so `APP_KEY` and credentials are set with
+  `hoshiko secret put` rather than a deployed `.env` (see [Vars and secrets](#vars-and-secrets)).
 - `hoshiko dev` uses the current interpreter and keeps its `PYTHONPATH`, so source checkouts work; `hoshiko
   deploy` installs `requirements.lock`, which must then include Kitsune, Pyloquent and their dependencies.
 
@@ -234,9 +268,7 @@ echo -n value | hoshiko secret put API_KEY   # also: secret list, secret delete
 ```
 
 These commands default to `--data-dir ./.hoshiko` (the `hoshiko dev` directory) and take `--app` when
-several applications are active. Secrets are bound on `env` like vars and restart the application when
-changed; they are stored in the control database (keep the data directory private). In `hoshiko dev`, a
-`.dev.vars` file (`NAME=value` lines) adds local secrets.
+several applications are active. See [Vars and secrets](#vars-and-secrets) for how secrets work.
 
 `hoshiko.testing.DevServer` runs a project under `hoshiko dev` for tests, and pytest gets a
 `hoshiko_dev` fixture automatically:

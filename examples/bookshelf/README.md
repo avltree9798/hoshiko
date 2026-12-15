@@ -38,18 +38,25 @@ hoshiko d1 execute DB --command "SELECT title, reads FROM books"
 
 `hoshiko dev` uses the packages in your current environment, but a deployment gets a fresh virtual
 environment with only what `requirements.lock` lists: the runtime packages from `requirements.txt`
-(`requirements-dev.txt` adds the test tools). The lock in this folder works on every Hoshiko target;
-regenerate it when `requirements.txt` changes, then deploy into a running `hoshiko serve`:
+(`requirements-dev.txt` adds the test tools). The committed lock works on every Hoshiko target.
+
+```sh
+hoshiko serve --data-dir ~/hoshiko-server                    # terminal 1
+# terminal 2: the app key first, as a secret, then the code
+python shokunin key:generate --show | hoshiko secret put APP_KEY --app bookshelf --data-dir ~/hoshiko-server
+hoshiko deploy . --data-dir ~/hoshiko-server
+```
+
+Kitsune reads `APP_KEY` (needed for cookies and sessions) and its other settings from Hoshiko's vars and
+secrets (see [Vars and secrets](../../README.md#vars-and-secrets)); without it, pages return 500. Real
+secrets don't belong in a `.env`: `hoshiko deploy` copies the folder as it is, `.env` included, and a
+secret takes precedence over the same name in `.env`.
+
+After changing `requirements.txt`, regenerate the lock:
 
 ```sh
 uv pip compile requirements.txt --universal --python-version 3.13 --only-binary :all: --generate-hashes -o requirements.lock
-hoshiko serve --data-dir ~/hoshiko-server                    # terminal 1
-hoshiko deploy . --data-dir ~/hoshiko-server                 # terminal 2
-python shokunin key:generate --show | hoshiko secret put APP_KEY --app bookshelf --data-dir ~/hoshiko-server
 ```
-
-The deployed app has no `.env`: Kitsune reads `APP_KEY` (needed for cookies and sessions) and any other
-settings from Hoshiko's vars and secrets. Until `APP_KEY` is set, pages return 500.
 
 ## Change the schema
 
