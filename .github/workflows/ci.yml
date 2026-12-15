@@ -98,7 +98,7 @@ jobs:
           # Remote deploy through the admin server, from the host, as a third version.
           curl -sf localhost:8788/ | grep -q dashboard.js
           curl -sf localhost:8788/dashboard.js > /dev/null
-          curl -sf localhost:8788/monaco/vs/loader.js > /dev/null   # the image bundles the code editor
+          curl -sf localhost:8788/monaco/vs/loader.js > /dev/null   # the code editor is bundled
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8788/api/status)" = 401
           export HOSHIKO_TOKEN="$(docker exec hoshiko hoshiko token create ci --data-dir /data)"
           python -m venv /tmp/cli && /tmp/cli/bin/pip install -q .

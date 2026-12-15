@@ -70,26 +70,17 @@ _STATIC = {
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 
-MONACO_VERSION = "0.52.2"
-MONACO_CDN = f"https://cdn.jsdelivr.net/npm/monaco-editor@{MONACO_VERSION}/min"
+MONACO_VERSION = "0.52.2"  # bundled in hoshiko/dashboard/monaco by scripts/vendor_monaco.py
 
-
-def monaco_vendored() -> bool:
-    """Whether `scripts/vendor_monaco.py` bundled the editor into the package."""
-    return resources.files("hoshiko").joinpath("dashboard", "monaco", "vs", "loader.js").is_file()
-
-
-def _csp() -> str:
-    # The code editor (Monaco, the editor of VS Code) adds style elements at run time and runs its
-    # language services in web workers. Without a bundled copy it loads from one pinned CDN path.
-    cdn = "" if monaco_vendored() else f" https://cdn.jsdelivr.net/npm/monaco-editor@{MONACO_VERSION}/"
-    return (f"default-src 'none'; script-src 'self'{cdn}; style-src 'self' 'unsafe-inline'{cdn}; "
-            f"font-src 'self' data:{cdn}; img-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; "
-            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+# The code editor (Monaco, the editor of VS Code) adds style elements at run time and runs its language
+# services in web workers created from blob: URLs. Everything is served from this server.
+_CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
+        "img-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; "
+        "frame-ancestors 'none'")
 
 
 _SECURITY_HEADERS = [
-    ("content-security-policy", _csp()),
+    ("content-security-policy", _CSP),
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
     ("referrer-policy", "no-referrer"),
@@ -473,8 +464,7 @@ class AdminServer:
         q = req.query
         match (req.method, req.path):
             case ("GET", "/api/session"):
-                return {"token": req.token_name, "url": self.sup.url, "version": _version(),
-                        "monaco": "/monaco/vs" if monaco_vendored() else f"{MONACO_CDN}/vs"}
+                return {"token": req.token_name, "url": self.sup.url, "version": _version(), "monaco": "/monaco/vs"}
             case ("GET", "/api/status"):
                 return await self._op({"op": "status"})
             case ("POST", "/api/rollback"):

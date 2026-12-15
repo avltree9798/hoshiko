@@ -23,12 +23,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /opt/hoshiko
 COPY pyproject.toml README.md ./
 COPY src ./src
-COPY scripts ./scripts
-# Bundle the dashboard's code editor (Monaco) so it works without internet access in the browser.
-# Build with --build-arg BUNDLE_MONACO=0 to load it from jsDelivr instead.
-ARG BUNDLE_MONACO=1
-RUN if [ "$BUNDLE_MONACO" = "1" ]; then python scripts/vendor_monaco.py; fi \
-    && pip install . && rm -rf /opt/hoshiko/src /opt/hoshiko/build /opt/hoshiko/scripts
+RUN pip install . && rm -rf /opt/hoshiko/src /opt/hoshiko/build
 
 # The supervisor and every `hoshiko` management command must run as the same user:
 # the management socket only accepts its own user.

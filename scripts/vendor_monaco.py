@@ -1,10 +1,9 @@
-"""Bundle the Monaco editor into the Hoshiko package, for servers without internet access.
+"""Update the Monaco editor bundled in hoshiko/dashboard/monaco (the dashboard's code editor).
 
-    python scripts/vendor_monaco.py      # before `pip install .` or `docker build`
+    python scripts/vendor_monaco.py      # after changing MONACO_VERSION in src/hoshiko/_admin.py
 
-Without a bundled copy the dashboard's code editor loads Monaco from a pinned
-jsDelivr path. The tarball's SHA-512 is checked against the npm registry's
-published integrity value before anything is unpacked.
+The tarball's SHA-512 is checked against the npm registry's published integrity
+value before anything is unpacked. Commit the result.
 """
 
 from __future__ import annotations

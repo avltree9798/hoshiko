@@ -223,7 +223,7 @@ function loadMonaco() {
     const timer = setTimeout(() => reject(new Error("timed out")), 15000);
     const script = document.createElement("script");
     script.src = `${base}/loader.js`;
-    script.onerror = () => { clearTimeout(timer); reject(new Error("could not load the editor")); };
+    script.onerror = () => { clearTimeout(timer); reject(new Error("its files are missing from this server")); };
     script.onload = () => {
       window.MonacoEnvironment = {
         getWorkerUrl: () => URL.createObjectURL(new Blob(
@@ -246,53 +246,28 @@ const LANGS = { py: "python", toml: "ini", sql: "sql", json: "json", html: "html
 
 function language(path) { return LANGS[path.split(".").pop().toLowerCase()] || "plaintext"; }
 
-// A small editor interface over Monaco, with a plain text area when Monaco cannot load (offline).
 async function makeEditor(host, onChange, onSave) {
   const dark = matchMedia("(prefers-color-scheme: dark)").matches;
-  try {
-    const monaco = await loadMonaco();
-    const ed = monaco.editor.create(host, {
-      automaticLayout: true, theme: dark ? "vs-dark" : "vs", fontSize: 13, minimap: { enabled: false },
-      scrollBeyondLastLine: false, tabSize: 4, insertSpaces: true, renderWhitespace: "selection",
-    });
-    const models = new Map();
-    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, onSave);
-    ed.onDidChangeModelContent(() => onChange(ed.getValue()));
-    return {
-      kind: "monaco",
-      open(path, content) {
-        let m = models.get(path);
-        if (!m) { m = monaco.editor.createModel(content, language(path), monaco.Uri.file(path)); models.set(path, m); }
-        ed.setModel(m);
-        ed.focus();
-      },
-      drop(path) { const m = models.get(path); if (m) { m.dispose(); models.delete(path); } },
-      value: () => ed.getValue(),
-      dispose() { for (const m of models.values()) m.dispose(); ed.dispose(); },
-    };
-  } catch (_) {
-    const area = h("textarea", { class: "plain-editor", spellcheck: "false", wrap: "off" });
-    area.addEventListener("input", () => onChange(area.value));
-    area.addEventListener("keydown", (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); onSave(); }
-      if (e.key === "Tab") { e.preventDefault(); area.setRangeText("    ", area.selectionStart, area.selectionEnd, "end"); onChange(area.value); }
-    });
-    host.replaceChildren(area);
-    const buffers = new Map();
-    let current = null;
-    return {
-      kind: "plain",
-      open(path, content) {
-        if (current !== null) buffers.set(current, area.value);
-        current = path;
-        area.value = buffers.has(path) ? buffers.get(path) : content;
-        area.focus();
-      },
-      drop(path) { buffers.delete(path); if (current === path) { current = null; area.value = ""; } },
-      value: () => area.value,
-      dispose() {},
-    };
-  }
+  const monaco = await loadMonaco();
+  host.replaceChildren();
+  const ed = monaco.editor.create(host, {
+    automaticLayout: true, theme: dark ? "vs-dark" : "vs", fontSize: 13, minimap: { enabled: false },
+    scrollBeyondLastLine: false, tabSize: 4, insertSpaces: true, renderWhitespace: "selection",
+  });
+  const models = new Map();
+  ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, onSave);
+  ed.onDidChangeModelContent(() => onChange(ed.getValue()));
+  return {
+    open(path, content) {
+      let m = models.get(path);
+      if (!m) { m = monaco.editor.createModel(content, language(path), monaco.Uri.file(path)); models.set(path, m); }
+      ed.setModel(m);
+      ed.focus();
+    },
+    drop(path) { const m = models.get(path); if (m) { m.dispose(); models.delete(path); } },
+    value: () => ed.getValue(),
+    dispose() { for (const m of models.values()) m.dispose(); ed.dispose(); },
+  };
 }
 
 async function tabCode(app, body) {
@@ -310,17 +285,20 @@ async function tabCode(app, body) {
   const saveBtn = h("button", { class: "btn small", disabled: true, onclick: () => save() }, "Save");
   const delBtn = h("button", { class: "btn small danger", disabled: true, onclick: () => remove() }, "Delete");
   const deployBtn = h("button", { class: "btn primary", onclick: () => deploy() }, "Save all and deploy");
-  const editor = await makeEditor(host,
-    (value) => {
-      if (current === null) return;
-      if (value === saved.get(current)) dirty.delete(current); else dirty.add(current);
-      renderFiles();
-      saveBtn.disabled = !dirty.has(current);
-    },
-    () => save());
-  if (editor.kind === "plain") {
-    msg.replaceChildren(h("div", { class: "hint" }, "The VS Code editor could not load (no internet access from this browser?), so this is a plain text editor. ",
-      "Bundle it on the server with ", h("code", {}, "python scripts/vendor_monaco.py"), " to work offline."));
+  let editor;
+  try {
+    editor = await makeEditor(host,
+      (value) => {
+        if (current === null) return;
+        if (value === saved.get(current)) dirty.delete(current); else dirty.add(current);
+        renderFiles();
+        saveBtn.disabled = !dirty.has(current);
+      },
+      () => save());
+  } catch (ex) {
+    body.append(errorBox(new Error(`The code editor could not load: ${ex.message || ex}. ` +
+      "Reinstall Hoshiko from a release or a full clone, which include the editor files.")));
+    return;
   }
 
   function renderFiles() {

@@ -390,9 +390,10 @@ broken edit fails the build and the current version keeps serving, and every edi
 version you can roll back. If the hoshi is later deployed from somewhere else, the editor says so and
 offers to load the active version's source. Files over 1 MiB and binary files are not editable.
 
-The editor loads Monaco from a pinned jsDelivr path, so the browser needs internet access. To bundle it
-instead (no CDN, stricter content policy), run `python scripts/vendor_monaco.py` before `pip install .`;
-the Docker image does this by default. Without either, the Code tab falls back to a plain text editor.
+Monaco is bundled with Hoshiko (`src/hoshiko/dashboard/monaco`), so the editor needs no internet
+access and the dashboard loads nothing from other sites. To upgrade it, change `MONACO_VERSION` in
+`src/hoshiko/_admin.py` and run `python scripts/vendor_monaco.py`, which checks the npm tarball against
+the registry's SHA-512 before unpacking it.
 
 `hoshiko deploy --remote` uploads the project as `deploy` would copy it, leaving out `.git`, virtual
 environments, `__pycache__`, other dot-folders and the local-only `.dev.vars` and `.env` files. The

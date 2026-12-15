@@ -7,4 +7,3 @@ dist/
 .pytest_cache/
 .hoshiko/
 .dev.vars
-src/hoshiko/dashboard/monaco/

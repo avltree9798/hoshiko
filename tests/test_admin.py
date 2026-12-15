@@ -152,6 +152,22 @@ def _remote(admin_url: str, token: str, *args: str, timeout: float = 300) -> sub
                           timeout=timeout)
 
 
+def test_code_editor_is_bundled(servers, tmp_path):
+    from importlib import resources
+
+    from hoshiko._admin import MONACO_VERSION
+
+    vs = resources.files("hoshiko").joinpath("dashboard", "monaco", "vs")
+    for rel in ("loader.js", "editor/editor.main.js", "editor/editor.main.css", "base/worker/workerMain.js",
+                "basic-languages/python/python.js"):
+        assert vs.joinpath(*rel.split("/")).is_file(), rel
+    assert MONACO_VERSION in vs.joinpath("editor", "editor.main.js").read_text()[:400]
+    s = _admin(servers, tmp_path / "data")
+    status, headers, body = _call(s.admin_url, "GET", "/monaco/vs/loader.js")
+    assert status == 200 and headers["content-type"].startswith("text/javascript") and body
+    assert "jsdelivr" not in headers["content-security-policy"]
+
+
 def test_admin_requires_a_token(servers, tmp_path):
     data = tmp_path / "data"
     s = _admin(servers, data)
