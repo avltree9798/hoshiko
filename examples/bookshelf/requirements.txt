@@ -1,4 +1,1 @@
-kitsune-framework>=0.2.0
-pytest>=8
-pytest-asyncio>=0.23
-faker>=18
+kitsune-framework>=0.3.0   # brings Pyloquent 0.7+ (the Hoshiko drivers)

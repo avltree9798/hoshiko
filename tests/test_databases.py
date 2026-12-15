@@ -26,14 +26,14 @@ def test_visibility_across_workers_restart_and_rename(servers, tmp_path):
     s.stop()
 
     # Rename the binding but keep the database ID: same data.
-    manifest = (project / "worker.toml").read_text().replace("[databases.store]", "[databases.catalogue]")
-    (project / "worker.toml").write_text(manifest)
+    manifest = (project / "hoshi.toml").read_text().replace("[databases.store]", "[databases.catalogue]")
+    (project / "hoshi.toml").write_text(manifest)
     s = dev(servers, project).start()
     assert s.json("GET", "/db/catalogue/get?k=sku-1")[2]["row"] == {"k": "sku-1", "v": "Widget"}
     s.stop()
 
     # A different database ID is independent.
-    (project / "worker.toml").write_text(manifest.replace('"store-v1"', '"store-v2"'))
+    (project / "hoshi.toml").write_text(manifest.replace('"store-v1"', '"store-v2"'))
     s = dev(servers, project).start()
     assert s.json("GET", "/db/catalogue/get?k=sku-1")[2]["row"] is None
 

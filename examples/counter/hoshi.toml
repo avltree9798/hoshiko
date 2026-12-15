@@ -2,6 +2,6 @@ name = "counter-service"
 entrypoint = "app:fetch"
 python = "3.13"
 
-[durable_objects.counters]
+[kura.counters]
 class = "app:Counter"
 namespace_id = "counters-v1"

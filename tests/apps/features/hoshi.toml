@@ -9,13 +9,13 @@ GREETING = "hello"
 [triggers]
 crons = ["*/5 * * * *"]
 
-[[kv_namespaces]]
+[[stores]]
 binding = "CACHE"
 id = "cache-v1"
 
-[[r2_buckets]]
+[[buckets]]
 binding = "FILES"
-bucket_name = "files-v1"
+bucket = "files-v1"
 
 [[queues.producers]]
 binding = "JOBS"
@@ -28,11 +28,11 @@ max_batch_timeout = 0.2
 max_retries = 1
 dead_letter_queue = "jobs-dead"
 
-[[services]]
+[[links]]
 binding = "BACKEND"
-service = "backend"
+hoshi = "backend"
 
-[durable_objects.TIMERS]
+[kura.TIMERS]
 class = "app:Timer"
 namespace_id = "timers-v1"
 

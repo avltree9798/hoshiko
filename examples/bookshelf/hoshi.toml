@@ -12,8 +12,8 @@ python = "3.13"
 database_id = "bookshelf-db"
 migrations = "database/hoshiko"
 
-# One Durable Object per reading shelf, each with its own SQLite database (app/objects/shelf.py).
-[durable_objects.SHELVES]
+# One kura per reading shelf, each with its own SQLite database (app/objects/shelf.py).
+[kura.SHELVES]
 class = "app.objects.shelf:Shelf"
 namespace_id = "bookshelf-shelves-v1"
 
@@ -33,6 +33,6 @@ max_batch_timeout = 1
 crons = ["0 3 * * *"]
 handler = "app.events:nightly"
 
-[[kv_namespaces]]
+[[stores]]
 binding = "CACHE"
 id = "bookshelf-cache"

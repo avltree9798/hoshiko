@@ -83,7 +83,12 @@ def test_manifest_new_sections_round_trip():
     ({"triggers": {"crons": ["nope"]}}, "triggers.crons"),
     ({"kv_namespaces": [{"binding": "A", "id": "x"}], "r2_buckets": [{"binding": "A", "bucket_name": "abc"}]},
      "more than once"),
-    ({"r2_buckets": [{"binding": "B", "bucket_name": "UPPER"}]}, "bucket_name"),
+    ({"r2_buckets": [{"binding": "B", "bucket_name": "UPPER"}]}, "buckets.B.bucket"),
+    ({"buckets": [{"binding": "B", "bucket": "UPPER"}]}, "buckets.B.bucket"),
+    ({"links": [{"binding": "S", "hoshi": "bad name"}]}, "links.S.hoshi"),
+    ({"kura": {}, "durable_objects": {}}, "either"),
+    ({"buckets": [{"binding": "B", "bucket": "abc", "bucket_name": "abc"}]}, "either"),
+    ({"kura": {"x": {"class": "a:B", "namespace_id": "n"}}, "databases": {"x": {"database_id": "d"}}}, "a kura and a database"),
     ({"queues": {"consumers": [{"queue": "q", "max_batch_size": 500}]}}, "max_batch_size"),
     ({"queues": {"consumers": [{"queue": "q", "dead_letter_queue": "q"}]}}, "dead_letter_queue"),
     ({"services": [{"binding": "S", "service": "bad name"}]}, "application name"),
@@ -92,6 +97,35 @@ def test_manifest_new_sections_round_trip():
 def test_manifest_new_sections_rejected(extra, message):
     with pytest.raises(ManifestError, match=message):
         _validate(dict(BASE, **extra), source="test")
+
+
+def test_hoshiko_names_and_legacy_names_are_equivalent(tmp_path):
+    new = _validate(dict(
+        BASE,
+        kura={"COUNTERS": {"class": "app:Counter", "namespace_id": "counters-v1"}},
+        stores=[{"binding": "CACHE", "id": "cache-v1"}],
+        buckets=[{"binding": "FILES", "bucket": "files-v1"}],
+        links=[{"binding": "AUTH", "hoshi": "auth"}],
+    ), source="hoshi.toml")
+    old = _validate(dict(
+        BASE,
+        durable_objects={"COUNTERS": {"class": "app:Counter", "namespace_id": "counters-v1"}},
+        kv_namespaces=[{"binding": "CACHE", "id": "cache-v1"}],
+        r2_buckets=[{"binding": "FILES", "bucket_name": "files-v1"}],
+        services=[{"binding": "AUTH", "service": "auth"}],
+    ), source="worker.toml")
+    assert new.to_dict() == old.to_dict()
+
+    from hoshiko import Bucket, DurableObject, Kura, KVNamespace, Link, R2Bucket, Service, Store
+    from hoshiko._manifest import load_manifest, manifest_path
+
+    assert (Kura, Store, Bucket, Link) == (DurableObject, KVNamespace, R2Bucket, Service)
+    (tmp_path / "worker.toml").write_text('name = "legacy"\nentrypoint = "app:fetch"\n')
+    assert manifest_path(tmp_path).name == "worker.toml" and load_manifest(tmp_path).name == "legacy"
+    (tmp_path / "hoshi.toml").write_text('name = "current"\nentrypoint = "app:fetch"\n')
+    assert manifest_path(tmp_path).name == "hoshi.toml" and load_manifest(tmp_path).name == "current"
+    with pytest.raises(ManifestError, match="needs a hoshi.toml"):
+        load_manifest(tmp_path / "missing")
 
 
 def test_dev_vars(tmp_path):
@@ -294,3 +328,31 @@ def test_response_stream_validation():
         Response.stream(b"bytes are not chunks")
     r = Response.stream(iter([b"a"]))
     assert r.body == b"" and "streamed" in repr(r)
+
+
+def test_management_command_without_server_explains_how_to_start_one(tmp_path):
+    from hoshiko.cli import ManagementClientError, management_request
+
+    with pytest.raises(ManagementClientError) as excinfo:
+        management_request(tmp_path, {"op": "status"})
+    message = str(excinfo.value)
+    assert "hoshiko serve --data-dir" in message
+    assert "hoshiko dev" in message
+
+
+def test_validation_explains_missing_packages(tmp_path):
+    import sys
+    from pathlib import Path
+
+    import hoshiko
+    from hoshiko._build import BuildError, validate
+    from hoshiko._manifest import load_manifest
+
+    (tmp_path / "hoshi.toml").write_text('name = "missing"\nentrypoint = "app:App"\n')
+    (tmp_path / "app.py").write_text("import not_a_locked_package\n")
+    runtime = Path(hoshiko.__file__).resolve().parent.parent
+    with pytest.raises(BuildError) as excinfo:
+        asyncio.run(validate(sys.executable, runtime, tmp_path, load_manifest(tmp_path)))
+    message = str(excinfo.value)
+    assert "not_a_locked_package" in message
+    assert "requirements.lock" in message and "uv pip compile" in message

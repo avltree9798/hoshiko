@@ -5,7 +5,7 @@ python = "3.13"
 [vars]
 GREETING = "hello"
 
-[durable_objects.lab]
+[kura.lab]
 class = "app:Lab"
 namespace_id = "lab-v1"
 

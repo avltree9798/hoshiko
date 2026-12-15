@@ -113,7 +113,12 @@ def _connect(data_dir: Path) -> socket.socket:
                 os.close(cwd)
     except (FileNotFoundError, ConnectionRefusedError):
         sock.close()
-        raise ManagementClientError(f"no Hoshiko supervisor is running for {data_dir}") from None
+        raise ManagementClientError(
+            f"no Hoshiko server is running for {data_dir}. Start one first with "
+            f"`hoshiko serve --data-dir {data_dir}` (in another terminal or as a service), "
+            "then run this command again. For local development, `hoshiko dev` in the "
+            "project folder needs no server."
+        ) from None
     return sock
 
 
@@ -334,19 +339,20 @@ def cmd_restore(args) -> int:
 
 # ---------------------------------------------------------------- project scaffolding
 
-_MINIMAL_WORKER = """name = "{name}"
+_MINIMAL_MANIFEST = """name = "{name}"
 entrypoint = "app:fetch"
 python = "3.13"
 
 [vars]
 GREETING = "Hello from Hoshiko"
 
-[durable_objects.COUNTERS]
+# A kura (蔵): one SQLite-backed counter per name.
+[kura.COUNTERS]
 class = "app:Counter"
 namespace_id = "{name}-counters-v1"
 """
 
-_MINIMAL_APP = '''from hoshiko import DurableObject, Request, Response
+_MINIMAL_APP = '''from hoshiko import Kura, Request, Response
 
 
 async def fetch(request: Request, env) -> Response:
@@ -358,7 +364,7 @@ async def fetch(request: Request, env) -> Response:
     return Response.text("Not found", status=404)
 
 
-class Counter(DurableObject):
+class Counter(Kura):
     def fetch(self, request: Request) -> Response:
         db = self.ctx.sql
         db.execute("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL)")
@@ -396,12 +402,12 @@ def cmd_new(args) -> int:
             print(f"hoshiko new: {target} is not empty", file=sys.stderr)
             return 1
         try:
-            _validate(tomllib.loads(_MINIMAL_WORKER.format(name=args.name)), source="worker.toml")
+            _validate(tomllib.loads(_MINIMAL_MANIFEST.format(name=args.name)), source="hoshi.toml")
         except ManifestError as exc:
             print(f"hoshiko new: {exc}", file=sys.stderr)
             return 1
         target.mkdir(parents=True, exist_ok=True)
-        (target / "worker.toml").write_text(_MINIMAL_WORKER.format(name=args.name))
+        (target / "hoshi.toml").write_text(_MINIMAL_MANIFEST.format(name=args.name))
         (target / "app.py").write_text(_MINIMAL_APP)
         (target / "requirements.txt").write_text("")
         (target / "requirements.lock").write_text(_MINIMAL_LOCK)
@@ -413,14 +419,14 @@ def cmd_new(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="hoshiko", description="Native Python workers with SQLite Durable Objects")
+    p = argparse.ArgumentParser(prog="hoshiko", description="Hoshiko: run hoshi (Python apps) with SQLite-backed kura on native CPython")
     p.add_argument("--version", action="version", version=f"hoshiko {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
 
     new = sub.add_parser("new", help="create a project (a Kitsune application by default)")
     new.add_argument("name")
     new.add_argument("--template", choices=["kitsune", "minimal"], default="kitsune",
-                     help="kitsune: a full Kitsune web application; minimal: a fetch handler and a Durable Object")
+                     help="kitsune: a full Kitsune web application; minimal: a fetch handler and a kura")
     new.add_argument("--directory", help="parent directory (default: the current directory)")
     new.set_defaults(func=cmd_new)
 

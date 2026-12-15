@@ -12,14 +12,14 @@ SITE_NAME = "Hoshiko notes"
 crons = ["0 * * * *"]
 
 # Key-value cache.
-[[kv_namespaces]]
+[[stores]]
 binding = "CACHE"
 id = "notes-cache"
 
 # File storage for attachments.
-[[r2_buckets]]
+[[buckets]]
 binding = "ATTACHMENTS"
-bucket_name = "notes-attachments"
+bucket = "notes-attachments"
 
 # A queue: the app sends to it and consumes it.
 [[queues.producers]]
@@ -33,8 +33,8 @@ max_batch_timeout = 1
 max_retries = 3
 dead_letter_queue = "notes-index-failed"
 
-# One Durable Object per reminder, using alarms.
-[durable_objects.REMINDERS]
+# One kura per reminder, using alarms.
+[kura.REMINDERS]
 class = "app:Reminder"
 namespace_id = "notes-reminders-v1"
 

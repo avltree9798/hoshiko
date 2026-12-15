@@ -1,10 +1,10 @@
-"""A Durable Object per reading shelf, with its own SQLite database used through Pyloquent."""
+"""A kura per reading shelf, with its own SQLite database used through Pyloquent."""
 
 from __future__ import annotations
 
 from typing import Optional
 
-from hoshiko import DurableObject, Request, Response
+from hoshiko import Kura, Request, Response
 from pyloquent import Model, use_manager
 from pyloquent.hoshiko import object_manager
 
@@ -18,7 +18,7 @@ class ShelfItem(Model):
     title: str
 
 
-class Shelf(DurableObject):
+class Shelf(Kura):
     """Requests for one shelf run one at a time, so the order of items is always consistent."""
 
     async def fetch(self, request: Request) -> Response:

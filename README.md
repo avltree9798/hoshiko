@@ -1,21 +1,56 @@
 # Hoshiko (星子)
 
-Hoshiko runs HTTP applications in warm, native CPython 3.13 processes on a single host. An application
-addresses a **Durable Object** by name, sends it a request, and the object keeps its state in its own
-SQLite database. Only one handler runs at a time for a given object, and acknowledged writes survive
-eviction, upgrades and restarts. HTTP workers can also share named SQLite databases (D1-style).
+Hoshiko (星子, "star child") runs Python applications, each one a **hoshi** (星, star), in warm, native
+CPython 3.13 processes on a single host. A hoshi addresses a **kura** (蔵, storehouse) by name, sends it a
+request, and the kura keeps its state in its own SQLite database. Only one handler runs at a time for a
+given kura, and acknowledged writes survive eviction, upgrades and restarts. A hoshi can also share named
+SQLite databases, keep values in **stores** and files in **buckets**, use **queues** and cron
+**triggers**, and call other hoshi through **links**.
 
-It follows the Cloudflare Workers model (a `fetch` entry point, an `env` of bindings, Durable Objects, a
-D1-compatible database API and `[vars]`) on ordinary CPython, so any wheel works. Applications are written
+The programming model will feel familiar if you know serverless edge platforms (a `fetch` entry point, an
+`env` of bindings, a prepared-statement database API compatible with D1), but it runs on ordinary
+CPython, so any wheel works. Applications are written
 with [Kitsune](https://github.com/avltree9798/kitsune), the default framework, and its ORM
 [Pyloquent](https://github.com/avltree9798/pyloquent), or as a bare `fetch` handler or any ASGI app.
 
-The full v1 specification is in [docs/SPEC.md](docs/SPEC.md).
+| Hoshiko | Meaning | Configured with |
+|---|---|---|
+| hoshi | an application (a project with a `hoshi.toml`) | `hoshi.toml` |
+| kura | a named, stateful object with its own SQLite database | `[kura.NAME]`, `class Counter(hoshiko.Kura)` |
+| database | a SQLite database shared by a hoshi's workers | `[databases.NAME]` |
+| store | a key-value store | `[[stores]]` (`hoshiko.Store`) |
+| bucket | file (object) storage | `[[buckets]]` (`hoshiko.Bucket`) |
+| queue | a durable message queue | `[[queues.producers]]`, `[[queues.consumers]]` |
+| trigger | a cron schedule | `[triggers]` |
+| link | a call to another hoshi on the same host | `[[links]]` (`hoshiko.Link`) |
+
+Projects written with the earlier Workers-style names (`worker.toml`, `[durable_objects]`,
+`DurableObject`, `[[kv_namespaces]]`, `[[r2_buckets]]`, `[[services]]`) keep working unchanged.
+
+The full v1 specification is in [docs/SPEC.md](docs/SPEC.md) (written with the earlier names).
+
+## Installation
+
+Hoshiko is not on PyPI yet; install it from a clone. It needs CPython 3.13 and SQLite 3.35 or later on
+Linux or macOS (amd64 or arm64).
+
+```sh
+git clone https://github.com/avltree9798/hoshiko.git
+cd hoshiko
+python3.13 -m venv .venv
+source .venv/bin/activate
+pip install -e .                    # the `hoshiko` command; add ".[test]" for the test suite
+pip install kitsune-framework       # optional: the default framework for `hoshiko new` (brings Pyloquent)
+hoshiko --version
+```
+
+`-e` (editable) means a `git pull` updates the installed command. For a server, see
+[Running with Docker](#running-with-docker), or install the same way and run `hoshiko serve` under your
+service manager (systemd, launchd) as one dedicated user.
 
 ## Quick start
 
 ```sh
-pip install -e . kitsune-framework
 hoshiko new shop && cd shop                          # a Kitsune application (--template minimal for a bare one)
 hoshiko dev                                          # http://127.0.0.1:8787
 ```
@@ -33,7 +68,7 @@ Stop and start `hoshiko dev` again and the next call returns `{"value":3}`. Stat
 
 ## Writing an application
 
-A project has a `worker.toml`, Python source and a hash-locked `requirements.lock` (it can be empty).
+A project has a `hoshi.toml`, Python source and a hash-locked `requirements.lock` (it can be empty).
 
 ```toml
 name = "counter-service"
@@ -44,7 +79,7 @@ python = "3.13"
 [vars]                     # plain-text environment values, read as env.GREETING
 GREETING = "hello"
 
-[durable_objects.counters]
+[kura.counters]
 class = "app:Counter"
 namespace_id = "counters-v1"
 
@@ -54,17 +89,49 @@ migrations = "migrations/catalogue"
 ```
 
 ```python
-from hoshiko import DurableObject, Request, Response
+from hoshiko import Kura, Request, Response
 
 async def fetch(request: Request, env) -> Response:
     row = await env.catalogue.prepare("SELECT title FROM products WHERE sku = ?").bind("a1").first()
     return await env.counters.get_by_name("blue").fetch(request)
 
-class Counter(DurableObject):
+class Counter(Kura):
     def fetch(self, request: Request) -> Response:          # synchronous
         value = self.ctx.sql.execute("SELECT 1").fetchone()[0]
         return Response.json({"value": value})
 ```
+
+### Vars and secrets
+
+An application's configuration comes from two places, and both are read the same way: as attributes of
+`env` (`env.GREETING`, `env.API_KEY`), or `hoshiko.get_env()` from code that isn't handed `env`.
+
+| | Where it lives | Use it for |
+|---|---|---|
+| **Vars** | `[vars]` in `hoshi.toml`, deployed with the code | Non-sensitive settings: names, feature flags, URLs. |
+| **Secrets** | The server's control database, set with `hoshiko secret` | Keys, passwords, tokens: anything that must not be in the repository. |
+
+```sh
+# on the server (secrets belong to the app name, so they can be set before its first deploy)
+echo -n "sk_live_..." | hoshiko secret put API_KEY --app shop --data-dir /srv/hoshiko
+hoshiko secret put DB_PASSWORD --app shop --data-dir /srv/hoshiko     # prompts, nothing echoed
+hoshiko secret list   --app shop --data-dir /srv/hoshiko              # names only; values are never shown
+hoshiko secret delete API_KEY --app shop --data-dir /srv/hoshiko
+```
+
+- Values are text. A var's number or boolean becomes a string (`true`, `42`).
+- Secrets persist across deploys. Changing one restarts that app's processes so the new value takes
+  effect; other apps keep serving.
+- A secret can't share a name with a binding or a var (`hoshiko secret put` refuses; one that becomes a
+  clash after a deploy is ignored with a warning).
+- Locally, `hoshiko dev` also reads a `.dev.vars` file in the project (`NAME=value` lines, `#` comments,
+  optional quotes) and gives its values precedence over stored secrets. Keep it out of version control;
+  the notes example ships a `.dev.vars.example`.
+- Hoshiko does not put vars or secrets in `os.environ`, so one application's secrets never reach another
+  or a subprocess by accident. Kitsune reads them for its `env()` helper: set `APP_KEY` as a secret
+  (`python shokunin key:generate --show | hoshiko secret put APP_KEY --app NAME`) instead of deploying a `.env`.
+- Secrets are stored unencrypted in the data directory's control database, like the application data
+  itself, so keep the data directory private (`0700`, owned by the service user).
 
 ### SDK
 
@@ -76,7 +143,7 @@ class Counter(DurableObject):
 | `await handle.fetch(request)` | Returns after the object's transaction commits. Raises `Rejected`, `RolledBack` or `OutcomeUnknown`. |
 | `self.ctx.sql.execute(sql, params)` | Bound parameters, `fetchone/fetchmany/fetchall`. Handles and cursors expire when the invocation ends. |
 | `with self.ctx.sql.transaction():` | A savepoint inside the invocation's transaction: an exception rolls back only the block. |
-| `DurableObject.fetch` | `def` or `async def`. |
+| `Kura.fetch` | `def` or `async def`. |
 | `db.prepare(sql).bind(*v)` | As in D1: `await .first()` (row or `None`), `await .first("col")` (one value), `await .all()` and `await .run()` (a `D1Result` with `.results`, `.success` and `.meta.changes / .last_row_id / .duration / .rows_read / .rows_written`), `await .raw(column_names=False)` (lists) |
 | `await db.batch([stmts])` | One transaction; returns a list of `D1Result`. Any failure (`QueryError`) rolls back the whole batch. |
 | `await db.exec(sql)` | Runs `;`-separated statements without parameters; returns `{"count", "duration"}`. |
@@ -95,7 +162,7 @@ Hoshiko owns every transaction. `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT` (use `ct
 ### Kitsune and Pyloquent
 
 [examples/bookshelf](examples/bookshelf) is a complete Kitsune application with Pyloquent models on the
-shared database, a Durable Object using Pyloquent, and a queue consumer and cron job using the same models.
+shared database, a kura using Pyloquent, and a queue consumer and cron job using the same models.
 
 `hoshiko new NAME` runs `kitsune new NAME --hoshiko`: a Kitsune application with `interface = "asgi"`, a
 shared database bound as `DB` and Pyloquent's `hoshiko` driver as the default connection. Models then work
@@ -103,14 +170,14 @@ unchanged; queries go through the database service and a Pyloquent transaction i
 
 - `python shokunin hoshiko:migrations` (or `pyloquent hoshiko:migrations`) compiles Pyloquent migrations into
   the `NNNN_*.sql` files Hoshiko applies on activation. Compiled files are never renumbered or rewritten.
-- Inside a Durable Object, `pyloquent.hoshiko.object_manager(self.ctx)` runs models on the object's own
+- Inside a kura, `pyloquent.hoshiko.object_manager(self.ctx)` runs models on the object's own
   database, with transactions as savepoints:
 
 ```python
 from pyloquent import use_manager
 from pyloquent.hoshiko import object_manager
 
-class Board(DurableObject):
+class Board(Kura):
     async def fetch(self, request):
         with use_manager(object_manager(self.ctx)):
             note = await Note.create({"text": request.text()})
@@ -118,6 +185,8 @@ class Board(DurableObject):
 ```
 
 - Kitsune's `storage/` (logs, sessions, caches, uploads) maps to `hoshiko.storage_path()`.
+- Kitsune's `env()` sees the app's vars and secrets, so `APP_KEY` and credentials are set with
+  `hoshiko secret put` rather than a deployed `.env` (see [Vars and secrets](#vars-and-secrets)).
 - `hoshiko dev` uses the current interpreter and keeps its `PYTHONPATH`, so source checkouts work; `hoshiko
   deploy` installs `requirements.lock`, which must then include Kitsune, Pyloquent and their dependencies.
 
@@ -142,7 +211,7 @@ outbound HTTP effects are outside these guarantees. Shared database calls follow
 ## Development features
 
 [examples/notes](examples/notes) uses every feature below, with
-[examples/gateway](examples/gateway) in front of it through a service binding; its README lists a
+[examples/gateway](examples/gateway) in front of it through a link; its README lists a
 command to try for each one.
 
 ### Bindings and events
@@ -153,13 +222,13 @@ routes = ["shop.example.com", "*.shop.example.com"]   # host routing when severa
 [triggers]
 crons = ["*/5 * * * *", "@daily"]                      # UTC; calls scheduled(event, env, ctx)
 
-[[kv_namespaces]]
+[[stores]]
 binding = "CACHE"
 id = "cache-v1"
 
-[[r2_buckets]]
+[[buckets]]
 binding = "FILES"
-bucket_name = "files-v1"
+bucket = "files-v1"
 
 [[queues.producers]]
 binding = "JOBS"
@@ -172,19 +241,19 @@ max_batch_timeout = 5
 max_retries = 3
 dead_letter_queue = "jobs-dead"
 
-[[services]]
+[[links]]
 binding = "AUTH"
-service = "auth"               # another application on this host
+hoshi = "auth"                 # another hoshi on this host
 ```
 
 | Interface | Behaviour |
 |---|---|
 | `await env.CACHE.get(key, type="text"/"json"/"bytes")`, `.get_with_metadata`, `.put(key, value, expiration_ttl=, metadata=)`, `.delete`, `.list(prefix=, cursor=)` | Key-value store (TTL at least 60 s). |
-| `await env.FILES.put(key, data, http_metadata=, custom_metadata=)`, `.get(key, range=)`, `.head`, `.delete`, `.list(prefix=, delimiter=)` | Object storage; `get` returns an `R2ObjectBody` (`.bytes()`, `.text()`, `.json()`, `.write_http_metadata(headers)`). |
+| `await env.FILES.put(key, data, http_metadata=, custom_metadata=)`, `.get(key, range=)`, `.head`, `.delete`, `.list(prefix=, delimiter=)` | File storage; `get` returns an `R2ObjectBody` (`.bytes()`, `.text()`, `.json()`, `.write_http_metadata(headers)`). |
 | `await env.JOBS.send(body)`, `.send_batch([...], delay_seconds=)` | Durable queue. In `queue(batch, env)`, call `message.ack()` / `message.retry(delay_seconds=)`; unacknowledged messages are acked when the handler returns and retried when it raises. |
 | `async def scheduled(event, env, ctx)` | `event.cron`, `event.scheduled_time` (ms), `ctx.wait_until(coro)`. |
 | `await env.AUTH.fetch(request)` | Calls the `auth` application in-process, without the network. |
-| `self.ctx.storage.set_alarm(ms_or_datetime)`, `get_alarm()`, `delete_alarm()` | Durable Object alarms; `def alarm(self, info)` runs in a transaction and retries with backoff (up to 6 attempts). |
+| `self.ctx.storage.set_alarm(ms_or_datetime)`, `get_alarm()`, `delete_alarm()` | Kura alarms; `def alarm(self, info)` runs in a transaction and retries with backoff (up to 6 attempts). |
 | `Response.stream(async_iterable)` | Chunked response, for server-sent events and large bodies. |
 | `return hoshiko.websocket(handler)` | Accept a WebSocket upgrade; `async def handler(ws)`: `async for msg in ws`, `await ws.send(...)`, `await ws.close()`. |
 
@@ -199,9 +268,7 @@ echo -n value | hoshiko secret put API_KEY   # also: secret list, secret delete
 ```
 
 These commands default to `--data-dir ./.hoshiko` (the `hoshiko dev` directory) and take `--app` when
-several applications are active. Secrets are bound on `env` like vars and restart the application when
-changed; they are stored in the control database (keep the data directory private). In `hoshiko dev`, a
-`.dev.vars` file (`NAME=value` lines) adds local secrets.
+several applications are active. See [Vars and secrets](#vars-and-secrets) for how secrets work.
 
 `hoshiko.testing.DevServer` runs a project under `hoshiko dev` for tests, and pytest gets a
 `hoshiko_dev` fixture automatically:
@@ -215,6 +282,19 @@ def test_home(hoshiko_dev):
 ```
 
 ## Operating
+
+`hoshiko deploy`, `status`, `health`, `backup`, `restore` and the other management commands talk to a
+running server through its data directory, so start `hoshiko serve` first (in another terminal, or as a
+service) and point both at the same `--data-dir`. `hoshiko dev` is different: it runs one project on its
+own and needs no server.
+
+```sh
+# terminal 1: the server
+hoshiko serve --data-dir /srv/hoshiko
+# terminal 2: deploy into it
+hoshiko deploy ./my-app --data-dir /srv/hoshiko
+curl http://127.0.0.1:8787/
+```
 
 ```sh
 hoshiko serve --data-dir /srv/hoshiko             # start or recover; empty dir waits for a deploy
@@ -249,6 +329,57 @@ with its checksummed ledger. Editing an applied file fails validation. A databas
 code rollback) is accepted; the code must be compatible with the schema.
 
 The management socket is `DATA_DIR/run/manage.sock` (directory 0700, socket 0600, peer UID checked on Linux).
+
+### Adding and updating applications
+
+One server hosts any number of applications. `hoshiko deploy PROJECT` installs the project as a new
+application if its `name` is new, or as the next version of that application if it already runs there.
+Other applications keep serving throughout.
+
+```sh
+hoshiko deploy ./shop    --data-dir /srv/hoshiko   # name = "shop"  -> new app, version 1
+hoshiko deploy ./blog    --data-dir /srv/hoshiko   # name = "blog"  -> a second app
+hoshiko deploy ./shop    --data-dir /srv/hoshiko   # shop version 2, zero downtime
+hoshiko status --data-dir /srv/hoshiko             # every app, its version and pools
+```
+
+Give each application `routes = ["shop.example.com"]` in its manifest so requests reach it by host
+name; an application without routes receives every host no other app claims. Put a TLS-terminating
+proxy (Caddy, nginx, a load balancer) in front and forward all hosts to Hoshiko's port.
+
+### Running with Docker
+
+The repository's `Dockerfile` runs `hoshiko serve` with the data directory on a volume. Applications are
+not baked into the image: each deploy builds its own virtual environment inside the volume, so you add
+and upgrade apps without rebuilding or restarting the container.
+
+```sh
+docker build -t hoshiko .
+docker run -d --init --name hoshiko -p 8787:8787 \
+    -v hoshiko-data:/data -v "$PWD/apps:/apps:ro" hoshiko
+
+docker exec hoshiko hoshiko deploy /apps/shop --data-dir /data     # deploy (or upgrade) an app
+docker exec hoshiko hoshiko status --data-dir /data
+docker exec -i hoshiko hoshiko secret put API_KEY --app shop --data-dir /data < api_key.txt
+docker exec hoshiko hoshiko tail --data-dir /data
+```
+
+Or with Compose (`compose.yaml` mounts `examples/` as `/apps`):
+
+```sh
+docker compose up -d
+docker compose exec hoshiko hoshiko deploy /apps/counter --data-dir /data
+curl -X POST localhost:8787/counters/blue
+```
+
+- Run management commands with `docker exec`: they must run as the container's `hoshiko` user, the
+  only user the management socket accepts.
+- The project directory only needs to be readable during `deploy`, which copies it into `/data`.
+- `deploy` installs each app's `requirements.lock` from PyPI, so the container needs outbound access
+  (or pass `--find-links` / `--index-url` to point at your own wheels).
+- Keep `--init` (`init: true` in Compose) and allow at least the drain deadline (30 s by default) for
+  `docker stop`, so requests finish before the container exits.
+- Back up by stopping the container and copying the volume, or online with `hoshiko backup`.
 
 ### Data directory
 
@@ -325,5 +456,5 @@ commit, lost acknowledgement, supervisor recovery without overlap, upgrade conti
 both sides of the switch, failed activation, overload and cancellation, storage failure, backups,
 shared-database visibility/atomicity/operations, a locked native wheel, ASGI apps, the D1-compatible
 API, and (when Kitsune and Pyloquent are installed, as in the CI `frameworks` job) a scaffolded Kitsune
-application using Pyloquent models on a shared database and inside Durable Objects. Some tests use the
+application using Pyloquent models on a shared database and inside kura. Some tests use the
 `HOSHIKO_TEST_FAULTS` environment variable for fault injection; never set it in production.

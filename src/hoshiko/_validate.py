@@ -30,7 +30,7 @@ def main() -> int:
             errors.append(f"cannot import {spec['class']} for binding {binding!r}: {type(exc).__name__}: {exc}")
             continue
         if not (isinstance(cls, type) and issubclass(cls, DurableObject)):
-            errors.append(f"{spec['class']} (binding {binding!r}) is not a hoshiko.DurableObject subclass")
+            errors.append(f"{spec['class']} (binding {binding!r}) is not a hoshiko.Kura subclass")
     for e in errors:
         print(e, file=sys.stderr)
     return 1 if errors else 0

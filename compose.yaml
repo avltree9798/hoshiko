@@ -1,0 +1,17 @@
+# docker compose up -d
+# docker compose exec hoshiko hoshiko deploy /apps/counter --data-dir /data
+services:
+  hoshiko:
+    build: .
+    image: hoshiko:latest
+    init: true                    # reaps worker processes if the supervisor is killed
+    ports:
+      - "8787:8787"
+    volumes:
+      - hoshiko-data:/data        # deployments, databases, objects, secrets
+      - ./examples:/apps:ro       # projects to deploy (point this at your own apps)
+    stop_grace_period: 60s        # time to drain requests on `docker compose down`
+    restart: unless-stopped
+
+volumes:
+  hoshiko-data:

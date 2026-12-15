@@ -3,6 +3,8 @@
 from ._sdk import (
     DeliveryError,
     DurableObject,
+    Kura,
+    KuraContext,
     Headers,
     HoshikoError,
     ObjectContext,
@@ -32,6 +34,11 @@ from ._bindings import (
     R2ObjectBody,
     Service,
 )
+# Hoshiko's names for the storage and link bindings (the Workers-style names remain available).
+Store = KVNamespace
+Bucket = R2Bucket
+Link = Service
+
 from ._events import ExecutionContext, Message, MessageBatch, ScheduledEvent
 from ._websocket import WebSocket, WebSocketDisconnect
 from ._env import get_env, in_hoshiko, storage_path
@@ -62,6 +69,11 @@ __all__ = [
     "storage_path",
     "DeliveryError",
     "DurableObject",
+    "Kura",
+    "KuraContext",
+    "Store",
+    "Bucket",
+    "Link",
     "Headers",
     "HoshikoError",
     "ObjectContext",
