@@ -328,3 +328,13 @@ def test_response_stream_validation():
         Response.stream(b"bytes are not chunks")
     r = Response.stream(iter([b"a"]))
     assert r.body == b"" and "streamed" in repr(r)
+
+
+def test_management_command_without_server_explains_how_to_start_one(tmp_path):
+    from hoshiko.cli import ManagementClientError, management_request
+
+    with pytest.raises(ManagementClientError) as excinfo:
+        management_request(tmp_path, {"op": "status"})
+    message = str(excinfo.value)
+    assert "hoshiko serve --data-dir" in message
+    assert "hoshiko dev" in message

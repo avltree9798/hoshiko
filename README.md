@@ -251,6 +251,19 @@ def test_home(hoshiko_dev):
 
 ## Operating
 
+`hoshiko deploy`, `status`, `health`, `backup`, `restore` and the other management commands talk to a
+running server through its data directory, so start `hoshiko serve` first (in another terminal, or as a
+service) and point both at the same `--data-dir`. `hoshiko dev` is different: it runs one project on its
+own and needs no server.
+
+```sh
+# terminal 1: the server
+hoshiko serve --data-dir /srv/hoshiko
+# terminal 2: deploy into it
+hoshiko deploy ./my-app --data-dir /srv/hoshiko
+curl http://127.0.0.1:8787/
+```
+
 ```sh
 hoshiko serve --data-dir /srv/hoshiko             # start or recover; empty dir waits for a deploy
 hoshiko deploy ./my-app --data-dir /srv/hoshiko   # build venv from the lock, validate, activate

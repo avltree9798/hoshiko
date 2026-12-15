@@ -113,7 +113,12 @@ def _connect(data_dir: Path) -> socket.socket:
                 os.close(cwd)
     except (FileNotFoundError, ConnectionRefusedError):
         sock.close()
-        raise ManagementClientError(f"no Hoshiko supervisor is running for {data_dir}") from None
+        raise ManagementClientError(
+            f"no Hoshiko server is running for {data_dir}. Start one first with "
+            f"`hoshiko serve --data-dir {data_dir}` (in another terminal or as a service), "
+            "then run this command again. For local development, `hoshiko dev` in the "
+            "project folder needs no server."
+        ) from None
     return sock
 
 
