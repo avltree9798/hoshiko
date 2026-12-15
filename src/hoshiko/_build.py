@@ -102,7 +102,9 @@ async def build_environment(
         # wherever that is: a virtual environment, the system, or PYTHONPATH during development.
         site_dir = venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
         site_dir.mkdir(parents=True, exist_ok=True)
-        (site_dir / "hoshiko-host.pth").write_text("".join(f"{p}\n" for p in host_paths))
+        # addsitedir, not plain path lines, so the .pth files in those directories (editable installs) apply too.
+        (site_dir / "hoshiko-host.pth").write_text(
+            f"import site; [site.addsitedir(p) for p in {list(host_paths)!r}]\n")
     vpython = str(venv / "bin" / "python")
     code, out = await _run([vpython, "-c", "import sys, json; print(json.dumps(list(sys.version_info[:2])))"])
     if code or json.loads(out.strip().splitlines()[-1]) != [3, 13]:
