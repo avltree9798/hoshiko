@@ -1,0 +1,9 @@
+CREATE TABLE notes (
+    id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    words INTEGER,
+    created_at REAL NOT NULL
+);
+CREATE TABLE reminders_sent (id INTEGER PRIMARY KEY, note_id INTEGER NOT NULL, sent_at REAL NOT NULL);
+CREATE TABLE stats (day TEXT PRIMARY KEY, notes INTEGER NOT NULL);

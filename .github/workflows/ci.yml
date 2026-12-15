@@ -58,6 +58,7 @@ jobs:
           python -m pip install -e ".[test]"
           python -m pip install "kitsune-framework @ git+https://github.com/avltree9798/kitsune@${KITSUNE_REF}"
           python -m pip install --force-reinstall --no-deps "pyloquent @ git+https://github.com/avltree9798/pyloquent@${PYLOQUENT_REF}"
+          python -m pip install pytest-asyncio   # used by examples/bookshelf's own test configuration
       - name: Test (fails if the Kitsune test is skipped)
         run: |
           set -o pipefail

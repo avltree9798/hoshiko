@@ -9,7 +9,7 @@ from http import HTTPStatus
 
 from ._limits import Limits
 
-_HOP_BY_HOP = {
+HOP_BY_HOP = _HOP_BY_HOP = {
     "connection",
     "keep-alive",
     "proxy-connection",
@@ -190,6 +190,27 @@ def encode_response(status: int, headers: list[tuple[str, str]], body: bytes, *,
         lines.append("connection: close")
     head_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", errors="replace")
     return head_bytes if head else head_bytes + body
+
+
+def encode_head(status: int, headers: list[tuple[str, str]], *, keep_alive: bool) -> bytes:
+    """Status line and headers for a streamed (chunked) response or a 101 upgrade.
+
+    Unlike :func:`encode_response` the caller's framing headers are kept: the
+    supervisor adds ``transfer-encoding`` or ``upgrade`` itself.
+    """
+    try:
+        reason = HTTPStatus(status).phrase
+    except ValueError:
+        reason = "Unknown"
+    lines = [f"HTTP/1.1 {status} {reason}"]
+    for k, v in headers:
+        if k.lower() == "date":
+            continue
+        lines.append(f"{k}: {v}")
+    lines.append(f"date: {formatdate(usegmt=True)}")
+    if not keep_alive:
+        lines.append("connection: close")
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", errors="replace")
 
 
 def simple_response(status: int, text: str, *, keep_alive: bool = False, extra: list[tuple[str, str]] | None = None) -> bytes:

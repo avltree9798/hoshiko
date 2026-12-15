@@ -38,6 +38,26 @@ class DatabaseBinding:
 
 
 @dataclass(frozen=True)
+class QueueConsumer:
+    queue: str
+    max_batch_size: int = 10
+    max_batch_timeout: float = 5.0
+    max_retries: int = 3
+    retry_delay: float = 0.0
+    dead_letter_queue: str | None = None
+    handler: str | None = None  # default: the entry point module's ``queue``
+
+    def to_dict(self) -> dict:
+        d = {"queue": self.queue, "max_batch_size": self.max_batch_size, "max_batch_timeout": self.max_batch_timeout,
+             "max_retries": self.max_retries, "retry_delay": self.retry_delay}
+        if self.dead_letter_queue:
+            d["dead_letter_queue"] = self.dead_letter_queue
+        if self.handler:
+            d["handler"] = self.handler
+        return d
+
+
+@dataclass(frozen=True)
 class Manifest:
     name: str
     entrypoint: str
@@ -46,6 +66,18 @@ class Manifest:
     databases: dict[str, DatabaseBinding] = field(default_factory=dict)
     interface: str = "fetch"
     vars: dict[str, str] = field(default_factory=dict)
+    routes: tuple[str, ...] = ()
+    crons: tuple[str, ...] = ()
+    scheduled_handler: str | None = None
+    kv_namespaces: dict[str, str] = field(default_factory=dict)  # binding -> namespace id
+    r2_buckets: dict[str, str] = field(default_factory=dict)  # binding -> bucket name
+    queue_producers: dict[str, str] = field(default_factory=dict)  # binding -> queue name
+    queue_consumers: dict[str, QueueConsumer] = field(default_factory=dict)  # queue name -> consumer
+    services: dict[str, str] = field(default_factory=dict)  # binding -> application name
+
+    def binding_names(self) -> set[str]:
+        return (set(self.durable_objects) | set(self.databases) | set(self.kv_namespaces) | set(self.r2_buckets)
+                | set(self.queue_producers) | set(self.services))
 
     def to_dict(self) -> dict:
         return {
@@ -54,6 +86,16 @@ class Manifest:
             "python": self.python,
             "interface": self.interface,
             "vars": dict(self.vars),
+            "routes": list(self.routes),
+            "triggers": {"crons": list(self.crons),
+                         **({"handler": self.scheduled_handler} if self.scheduled_handler else {})},
+            "kv_namespaces": [{"binding": b, "id": i} for b, i in self.kv_namespaces.items()],
+            "r2_buckets": [{"binding": b, "bucket_name": n} for b, n in self.r2_buckets.items()],
+            "queues": {
+                "producers": [{"binding": b, "queue": q} for b, q in self.queue_producers.items()],
+                "consumers": [c.to_dict() for c in self.queue_consumers.values()],
+            },
+            "services": [{"binding": b, "service": n} for b, n in self.services.items()],
             "durable_objects": {
                 b.binding: {"class": b.class_target, "namespace_id": b.namespace_id}
                 for b in self.durable_objects.values()
@@ -88,7 +130,8 @@ def _target(value, what: str, source: str) -> str:
 
 
 def _validate(data: dict, *, source: str) -> Manifest:
-    known = {"name", "entrypoint", "python", "interface", "vars", "durable_objects", "databases"}
+    known = {"name", "entrypoint", "python", "interface", "vars", "durable_objects", "databases", "routes",
+             "triggers", "kv_namespaces", "r2_buckets", "queues", "services"}
     unknown = set(data) - known
     if unknown:
         raise ManifestError(f"{source}: unknown keys {sorted(unknown)}")
@@ -168,20 +211,154 @@ def _validate(data: dict, *, source: str) -> Manifest:
                 raise ManifestError(f"{source}: databases.{binding}.migrations must be a relative path inside the project")
         databases[binding] = DatabaseBinding(binding, database_id, mig)
 
+    extra = _validate_extras(data, source, set(objects) | set(databases))
+
     raw_vars = data.get("vars", {})
     if not isinstance(raw_vars, dict):
         raise ManifestError(f"{source}: [vars] must be a table")
     variables: dict[str, str] = {}
     for key, value in raw_vars.items():
         _check_binding(key, source)
-        if key in objects or key in databases:
+        if key in objects or key in databases or key in extra["bindings"]:
             raise ManifestError(f"{source}: var {key!r} has the same name as a binding")
         if not isinstance(value, (str, int, float, bool)):
             raise ManifestError(f"{source}: vars.{key} must be a string, number or boolean")
         variables[key] = value if isinstance(value, str) else str(value).lower() if isinstance(value, bool) else str(value)
 
     return Manifest(name=name, entrypoint=entrypoint, python=python, durable_objects=objects, databases=databases,
-                    interface=interface, vars=variables)
+                    interface=interface, vars=variables, routes=extra["routes"], crons=extra["crons"],
+                    scheduled_handler=extra["scheduled_handler"], kv_namespaces=extra["kv"], r2_buckets=extra["r2"],
+                    queue_producers=extra["producers"], queue_consumers=extra["consumers"],
+                    services=extra["services"])
+
+
+_ROUTE = re.compile(r"^(\*|(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)$")
+_QUEUE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_BUCKET = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
+
+
+def _table_list(data: dict, key: str, source: str) -> list[dict]:
+    raw = data.get(key, [])
+    if isinstance(raw, dict):  # [section.BINDING] style is accepted as well as [[section]]
+        raw = [dict(v, binding=k) if isinstance(v, dict) else v for k, v in raw.items()]
+    if not isinstance(raw, list) or not all(isinstance(x, dict) for x in raw):
+        raise ManifestError(f"{source}: [[{key}]] must be an array of tables")
+    return raw
+
+
+def _keys(spec: dict, allowed: set[str], where: str, source: str) -> None:
+    extra = set(spec) - allowed
+    if extra:
+        raise ManifestError(f"{source}: {where} unknown keys {sorted(extra)}")
+
+
+def _number(spec: dict, key: str, default, lo, hi, where: str, source: str, integer: bool = False):
+    value = spec.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or (integer and not isinstance(value, int)):
+        raise ManifestError(f"{source}: {where}.{key} must be a {'whole ' if integer else ''}number")
+    if not lo <= value <= hi:
+        raise ManifestError(f"{source}: {where}.{key} must be between {lo} and {hi}")
+    return value
+
+
+def _validate_extras(data: dict, source: str, taken: set[str]) -> dict:
+    from ._cron import CronError, parse_cron
+
+    used = set(taken)
+
+    def claim(binding: str) -> None:
+        _check_binding(binding, source)
+        if binding in used:
+            raise ManifestError(f"{source}: binding {binding!r} is declared more than once")
+        used.add(binding)
+
+    routes = data.get("routes", [])
+    if not isinstance(routes, list) or not all(isinstance(r, str) and _ROUTE.match(r) for r in routes):
+        raise ManifestError(f"{source}: routes must be a list of host names, '*.example.com' patterns or '*'")
+
+    triggers = data.get("triggers", {})
+    if not isinstance(triggers, dict):
+        raise ManifestError(f"{source}: [triggers] must be a table")
+    _keys(triggers, {"crons", "handler"}, "[triggers]", source)
+    crons = triggers.get("crons", [])
+    if not isinstance(crons, list) or not all(isinstance(c, str) for c in crons) or len(crons) > 20:
+        raise ManifestError(f"{source}: triggers.crons must be a list of at most 20 cron expressions")
+    for c in crons:
+        try:
+            parse_cron(c)
+        except CronError as exc:
+            raise ManifestError(f"{source}: triggers.crons: {exc}") from None
+    handler = triggers.get("handler")
+    if handler is not None:
+        _target(handler, "triggers.handler", source)
+
+    kv: dict[str, str] = {}
+    for spec in _table_list(data, "kv_namespaces", source):
+        _keys(spec, {"binding", "id"}, "[[kv_namespaces]]", source)
+        claim(spec.get("binding", ""))
+        ns = spec.get("id")
+        if not isinstance(ns, str) or not _NAMESPACE_ID.match(ns):
+            raise ManifestError(f"{source}: kv_namespaces.{spec['binding']}.id must be 1-128 letters, digits, '.', '_' or '-'")
+        kv[spec["binding"]] = ns
+
+    r2: dict[str, str] = {}
+    for spec in _table_list(data, "r2_buckets", source):
+        _keys(spec, {"binding", "bucket_name"}, "[[r2_buckets]]", source)
+        claim(spec.get("binding", ""))
+        bucket = spec.get("bucket_name")
+        if not isinstance(bucket, str) or not _BUCKET.match(bucket):
+            raise ManifestError(f"{source}: r2_buckets.{spec['binding']}.bucket_name must be 3-63 lowercase letters, digits or hyphens")
+        r2[spec["binding"]] = bucket
+
+    queues = data.get("queues", {})
+    if not isinstance(queues, dict):
+        raise ManifestError(f"{source}: [queues] must be a table")
+    _keys(queues, {"producers", "consumers"}, "[queues]", source)
+    producers: dict[str, str] = {}
+    for spec in _table_list(queues, "producers", source):
+        _keys(spec, {"binding", "queue"}, "[[queues.producers]]", source)
+        claim(spec.get("binding", ""))
+        q = spec.get("queue")
+        if not isinstance(q, str) or not _QUEUE.match(q):
+            raise ManifestError(f"{source}: queues.producers.{spec['binding']}.queue must be 1-63 lowercase letters, digits or hyphens")
+        producers[spec["binding"]] = q
+    consumers: dict[str, QueueConsumer] = {}
+    for spec in _table_list(queues, "consumers", source):
+        where = "[[queues.consumers]]"
+        _keys(spec, {"queue", "max_batch_size", "max_batch_timeout", "max_retries", "retry_delay",
+                     "dead_letter_queue", "handler", "binding"}, where, source)
+        q = spec.get("queue")
+        if not isinstance(q, str) or not _QUEUE.match(q):
+            raise ManifestError(f"{source}: {where}.queue must be 1-63 lowercase letters, digits or hyphens")
+        if q in consumers:
+            raise ManifestError(f"{source}: queue {q!r} has more than one consumer")
+        dlq = spec.get("dead_letter_queue")
+        if dlq is not None and (not isinstance(dlq, str) or not _QUEUE.match(dlq) or dlq == q):
+            raise ManifestError(f"{source}: {where}.dead_letter_queue must name another queue")
+        h = spec.get("handler")
+        if h is not None:
+            _target(h, f"queues.consumers.{q}.handler", source)
+        consumers[q] = QueueConsumer(
+            queue=q,
+            max_batch_size=_number(spec, "max_batch_size", 10, 1, 100, where, source, integer=True),
+            max_batch_timeout=float(_number(spec, "max_batch_timeout", 5, 0, 60, where, source)),
+            max_retries=_number(spec, "max_retries", 3, 0, 100, where, source, integer=True),
+            retry_delay=float(_number(spec, "retry_delay", 0, 0, 43200, where, source)),
+            dead_letter_queue=dlq,
+            handler=h,
+        )
+
+    services: dict[str, str] = {}
+    for spec in _table_list(data, "services", source):
+        _keys(spec, {"binding", "service"}, "[[services]]", source)
+        claim(spec.get("binding", ""))
+        svc = spec.get("service")
+        if not isinstance(svc, str) or not _APP_NAME.match(svc):
+            raise ManifestError(f"{source}: services.{spec['binding']}.service must be an application name")
+        services[spec["binding"]] = svc
+
+    return {"routes": tuple(routes), "crons": tuple(crons), "scheduled_handler": handler, "kv": kv, "r2": r2,
+            "producers": producers, "consumers": consumers, "services": services, "bindings": used - set(taken)}
 
 
 def _check_binding(binding: str, source: str) -> None:

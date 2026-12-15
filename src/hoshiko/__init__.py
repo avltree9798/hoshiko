@@ -16,14 +16,44 @@ from ._sdk import (
     Response,
     RolledBack,
     SqlError,
+    WebSocketResponse,
+    websocket,
 )
 
-from ._bindings import D1Result, Database, PreparedStatement
+from ._bindings import (
+    BindingError,
+    D1Result,
+    Database,
+    KVNamespace,
+    PreparedStatement,
+    Queue,
+    R2Bucket,
+    R2Object,
+    R2ObjectBody,
+    Service,
+)
+from ._events import ExecutionContext, Message, MessageBatch, ScheduledEvent
+from ._websocket import WebSocket, WebSocketDisconnect
 from ._env import get_env, in_hoshiko, storage_path
 
 __version__ = "0.1.0.dev0"
 
 __all__ = [
+    "BindingError",
+    "ExecutionContext",
+    "KVNamespace",
+    "Message",
+    "MessageBatch",
+    "Queue",
+    "R2Bucket",
+    "R2Object",
+    "R2ObjectBody",
+    "ScheduledEvent",
+    "Service",
+    "WebSocket",
+    "WebSocketDisconnect",
+    "WebSocketResponse",
+    "websocket",
     "D1Result",
     "Database",
     "PreparedStatement",

@@ -1,0 +1,41 @@
+name = "features"
+entrypoint = "app:fetch"
+python = "3.13"
+routes = ["features.test", "*.features.test"]
+
+[vars]
+GREETING = "hello"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "cache-v1"
+
+[[r2_buckets]]
+binding = "FILES"
+bucket_name = "files-v1"
+
+[[queues.producers]]
+binding = "JOBS"
+queue = "jobs"
+
+[[queues.consumers]]
+queue = "jobs"
+max_batch_size = 5
+max_batch_timeout = 0.2
+max_retries = 1
+dead_letter_queue = "jobs-dead"
+
+[[services]]
+binding = "BACKEND"
+service = "backend"
+
+[durable_objects.TIMERS]
+class = "app:Timer"
+namespace_id = "timers-v1"
+
+[databases.store]
+database_id = "store-v1"
+migrations = "migrations/store"

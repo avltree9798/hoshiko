@@ -70,11 +70,14 @@ def cmd_dev(args) -> int:
         if args.host != "localhost":
             print("hoshiko dev only listens on loopback addresses", file=sys.stderr)
             return 2
-    project = Path(args.project).resolve()
-    data_dir = Path(args.data_dir) if args.data_dir else project / DEFAULT_DEV_DIR
+    projects = [Path(p).resolve() for p in (args.project or ["."])]
+    if len(set(projects)) != len(projects):
+        print("hoshiko dev: a project is listed twice", file=sys.stderr)
+        return 2
+    data_dir = Path(args.data_dir) if args.data_dir else projects[0] / DEFAULT_DEV_DIR
     return run_supervisor(
         ServeOptions(data_dir=data_dir, host=args.host, port=args.port, limits=_limits(args),
-                     dev_project=project, on_ready=_print_ready)
+                     dev_projects=projects, reload=not args.no_reload, on_ready=_print_ready)
     )
 
 
@@ -168,6 +171,113 @@ def cmd_health(args) -> int:
     ok = result["live"] if args.check == "live" else result["ready"]
     print(json.dumps(result))
     return 0 if ok else 1
+
+
+def cmd_trigger(args) -> int:
+    return _mgmt(args, {"op": "trigger_scheduled", "app": args.app, "cron": args.cron})
+
+
+def cmd_d1_execute(args) -> int:
+    if (args.command is None) == (args.file is None):
+        print("hoshiko d1 execute: give exactly one of --command and --file", file=sys.stderr)
+        return 2
+    sql = args.command if args.command is not None else Path(args.file).read_text()
+    try:
+        result = management_request(Path(args.data_dir), {"op": "db_execute", "app": args.app,
+                                                          "database": args.database, "sql": sql})
+    except ManagementClientError as exc:
+        print(f"hoshiko: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result["results"], indent=2))
+        return 0
+    for res in result["results"]:
+        if res["columns"]:
+            _print_table(res["columns"], res["rows"])
+        else:
+            print(f"{res['changes']} row(s) changed")
+    return 0
+
+
+def _cell(value) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, dict):
+        return json.dumps(value)
+    return str(value)
+
+
+def _print_table(columns: list[str], rows: list[dict]) -> None:
+    cells = [[_cell(r.get(c)) for c in columns] for r in rows]
+    widths = [max([len(c)] + [len(row[i]) for row in cells]) for i, c in enumerate(columns)]
+    line = "+".join("-" * (w + 2) for w in widths)
+    print("+" + line + "+")
+    print("| " + " | ".join(c.ljust(w) for c, w in zip(columns, widths)) + " |")
+    print("+" + line + "+")
+    for row in cells:
+        print("| " + " | ".join(v.ljust(w) for v, w in zip(row, widths)) + " |")
+    print("+" + line + "+")
+    print(f"{len(rows)} row(s)")
+
+
+def cmd_tail(args) -> int:
+    try:
+        sock = _connect(Path(args.data_dir))
+    except ManagementClientError as exc:
+        print(f"hoshiko: {exc}", file=sys.stderr)
+        return 1
+    search = args.search.lower() if args.search else None
+    try:
+        proto.send_frame(sock, {"t": "op", "op": "tail", "app": args.app})
+        while True:
+            frame = proto.recv_frame(sock)
+            if frame is None:
+                return 0
+            header, _ = frame
+            if header["t"] == "reply":
+                if not header.get("ok"):
+                    print(f"hoshiko: {header.get('error')}", file=sys.stderr)
+                    return 1
+                print("hoshiko: tailing logs (Ctrl-C to stop)", file=sys.stderr, flush=True)
+                continue
+            entry = header["entry"]
+            if args.status and str(entry.get("status", "")) != args.status and not (
+                    args.status == "error" and entry.get("level") in ("error", "critical")):
+                continue
+            if search and search not in json.dumps(entry).lower():
+                continue
+            print(json.dumps(entry) if args.json else _format_entry(entry), flush=True)
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        sock.close()
+
+
+def _format_entry(entry: dict) -> str:
+    skip = {"ts", "level", "proc", "logger", "msg"}
+    extra = " ".join(f"{k}={v}" for k, v in entry.items() if k not in skip and k != "traceback")
+    line = f"{entry.get('ts', '')} {entry.get('level', '').upper():5} {entry.get('proc', '')} {entry.get('msg', '')}"
+    if extra:
+        line += f" {extra}"
+    if entry.get("traceback"):
+        line += "\n" + entry["traceback"].rstrip()
+    return line
+
+
+def cmd_secret(args) -> int:
+    if args.action == "list":
+        return _mgmt(args, {"op": "secret_list", "app": args.app})
+    if args.action == "delete":
+        return _mgmt(args, {"op": "secret_delete", "app": args.app, "name": args.name})
+    if sys.stdin.isatty():
+        import getpass
+
+        value = getpass.getpass(f"Value for {args.name}: ")
+    else:
+        value = sys.stdin.read()
+        if value.endswith("\n"):
+            value = value[:-1]
+    return _mgmt(args, {"op": "secret_put", "app": args.app, "name": args.name, "value": value})
 
 
 def _confirm(args, what: str) -> bool:
@@ -314,8 +424,9 @@ def build_parser() -> argparse.ArgumentParser:
     new.add_argument("--directory", help="parent directory (default: the current directory)")
     new.set_defaults(func=cmd_new)
 
-    dev = sub.add_parser("dev", help="serve the local project on loopback")
-    dev.add_argument("project", nargs="?", default=".")
+    dev = sub.add_parser("dev", help="serve local projects on loopback, reloading on changes")
+    dev.add_argument("project", nargs="*", help="project directories (default: the current directory)")
+    dev.add_argument("--no-reload", action="store_true", help="do not restart when project files change")
     dev.add_argument("--host", default="127.0.0.1")
     dev.add_argument("--port", type=int, default=8787)
     dev.add_argument("--data-dir", help=f"default: PROJECT/{DEFAULT_DEV_DIR}")
@@ -347,6 +458,45 @@ def build_parser() -> argparse.ArgumentParser:
     health.add_argument("check", choices=["live", "ready"])
     health.add_argument("--data-dir", required=True)
     health.set_defaults(func=cmd_health)
+
+    data_default = {"default": DEFAULT_DEV_DIR, "help": f"data directory (default: ./{DEFAULT_DEV_DIR})"}
+
+    trigger = sub.add_parser("trigger", help="run a handler now (scheduled)")
+    trigger.add_argument("event", choices=["scheduled"])
+    trigger.add_argument("--cron", help="cron expression passed to the handler (default: the first one)")
+    trigger.add_argument("--app", help="application name, when several are active")
+    trigger.add_argument("--data-dir", **data_default)
+    trigger.set_defaults(func=cmd_trigger)
+
+    d1 = sub.add_parser("d1", help="shared SQLite databases")
+    d1_sub = d1.add_subparsers(dest="d1_command", required=True)
+    execute = d1_sub.add_parser("execute", help="run SQL against a database binding")
+    execute.add_argument("database", help="database binding name or database ID")
+    execute.add_argument("--command", help="SQL to run (several statements are allowed)")
+    execute.add_argument("--file", help="file of SQL statements")
+    execute.add_argument("--json", action="store_true", help="print results as JSON")
+    execute.add_argument("--app", help="application name, when several are active")
+    execute.add_argument("--data-dir", **data_default)
+    execute.set_defaults(func=cmd_d1_execute)
+
+    tail = sub.add_parser("tail", help="stream live logs from the running server")
+    tail.add_argument("--search", help="only entries containing this text")
+    tail.add_argument("--status", help="only requests with this HTTP status (or 'error' for errors)")
+    tail.add_argument("--json", action="store_true", help="print raw JSON log entries")
+    tail.add_argument("--app", help="only entries for this application")
+    tail.add_argument("--data-dir", **data_default)
+    tail.set_defaults(func=cmd_tail)
+
+    secret = sub.add_parser("secret", help="manage application secrets (bound on env like vars; values are never shown back)")
+    secret_sub = secret.add_subparsers(dest="action", required=True)
+    for action, help_text in (("put", "set a secret (value from stdin or a prompt)"),
+                              ("delete", "remove a secret"), ("list", "list secret names")):
+        a = secret_sub.add_parser(action, help=help_text)
+        if action != "list":
+            a.add_argument("name")
+        a.add_argument("--app", help="application name, when several are active")
+        a.add_argument("--data-dir", **data_default)
+        a.set_defaults(func=cmd_secret)
 
     for name, help_text in (("backup", "write a consistent backup"), ("restore", "restore a backup")):
         c = sub.add_parser(name, help=help_text)

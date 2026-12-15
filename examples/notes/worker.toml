@@ -1,0 +1,43 @@
+# A small notes service that shows Hoshiko's development features.
+name = "notes"
+entrypoint = "app:fetch"
+python = "3.13"
+routes = ["notes.localhost"]
+
+[vars]
+SITE_NAME = "Hoshiko notes"
+
+# Run scheduled() every hour (UTC). Try it now with: hoshiko trigger scheduled --app notes
+[triggers]
+crons = ["0 * * * *"]
+
+# Key-value cache.
+[[kv_namespaces]]
+binding = "CACHE"
+id = "notes-cache"
+
+# File storage for attachments.
+[[r2_buckets]]
+binding = "ATTACHMENTS"
+bucket_name = "notes-attachments"
+
+# A queue: the app sends to it and consumes it.
+[[queues.producers]]
+binding = "INDEX_QUEUE"
+queue = "notes-index"
+
+[[queues.consumers]]
+queue = "notes-index"
+max_batch_size = 10
+max_batch_timeout = 1
+max_retries = 3
+dead_letter_queue = "notes-index-failed"
+
+# One Durable Object per reminder, using alarms.
+[durable_objects.REMINDERS]
+class = "app:Reminder"
+namespace_id = "notes-reminders-v1"
+
+[databases.DB]
+database_id = "notes-db"
+migrations = "migrations/db"

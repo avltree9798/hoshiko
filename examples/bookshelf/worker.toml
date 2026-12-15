@@ -1,0 +1,38 @@
+# Bookshelf: a Kitsune application with Pyloquent models, served by Hoshiko.
+#   hoshiko dev            local server with hot reload
+#   hoshiko deploy         build and activate on a `hoshiko serve` host
+name = "bookshelf"
+entrypoint = "bootstrap.app:app"
+interface = "asgi"
+python = "3.13"
+
+# The shared database behind Pyloquent's "hoshiko" connection (config/database.py).
+# Write migrations with Pyloquent, then `python shokunin hoshiko:migrations` compiles them here.
+[databases.DB]
+database_id = "bookshelf-db"
+migrations = "database/hoshiko"
+
+# One Durable Object per reading shelf, each with its own SQLite database (app/objects/shelf.py).
+[durable_objects.SHELVES]
+class = "app.objects.shelf:Shelf"
+namespace_id = "bookshelf-shelves-v1"
+
+# Reads are counted in the background by app.events.on_book_read.
+[[queues.producers]]
+binding = "READS"
+queue = "book-reads"
+
+[[queues.consumers]]
+queue = "book-reads"
+handler = "app.events:on_book_read"
+max_batch_size = 25
+max_batch_timeout = 1
+
+# A nightly job (UTC); run it now with `hoshiko trigger scheduled`.
+[triggers]
+crons = ["0 3 * * *"]
+handler = "app.events:nightly"
+
+[[kv_namespaces]]
+binding = "CACHE"
+id = "bookshelf-cache"

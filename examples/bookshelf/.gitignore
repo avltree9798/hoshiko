@@ -1,0 +1,11 @@
+.env
+node_modules/
+public/build/
+public/hot
+.venv/
+__pycache__/
+*.sqlite
+storage/logs/*
+storage/framework/sessions/*
+storage/framework/cache/*
+!.gitignore
