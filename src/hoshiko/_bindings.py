@@ -11,7 +11,7 @@ from ._storage import validate_object_name
 class Transport(Protocol):
     async def call_object(self, binding: str, name: str, request: Request) -> tuple[dict, bytes]: ...
 
-    async def call_database(self, binding: str, op: str, statements: list[dict]) -> dict: ...
+    async def call_database(self, binding: str, op: str, statements: list[dict]) -> tuple[dict, bytes]: ...
 
 
 class Env:
@@ -74,6 +74,10 @@ class ObjectHandle:
 
 
 # ---------------------------------------------------------------- databases
+#
+# The shared database binding follows the Cloudflare D1 Workers API, so code
+# and libraries written for D1 (Pyloquent's D1 driver, for example) run here
+# unchanged: prepare/bind/first/all/raw/run, batch, exec and dump.
 
 
 def _encode_param(v):
@@ -92,27 +96,93 @@ def _decode_row(row: dict) -> dict:
     return {k: decode_value(v) for k, v in row.items()}
 
 
+class _AttrDict(dict):
+    """A dict that also allows attribute access, like a converted D1 JS object."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+
+class D1Result(_AttrDict):
+    """Result of one statement, shaped like D1's ``D1Result``.
+
+    ``result.results`` (row mappings), ``result.success`` and ``result.meta``
+    (``changes``, ``last_row_id``, ``duration``, ``rows_read``,
+    ``rows_written``, ``changed_db``). Also a mapping: ``result["meta"]``.
+    """
+
+    @classmethod
+    def from_wire(cls, raw: dict, duration_ms: float) -> "D1Result":
+        rows = [_decode_row(r) for r in raw["rows"]]
+        changes = raw["changes"]
+        return cls(
+            columns=raw.get("columns", []),
+            results=rows,
+            success=True,
+            meta=_AttrDict(
+                changes=changes,
+                last_row_id=raw["last_row_id"],
+                duration=duration_ms,
+                rows_read=len(rows),
+                rows_written=changes,
+                changed_db=changes > 0,
+                served_by="hoshiko",
+            ),
+        )
+
+    @property
+    def changes(self) -> int:
+        return self["meta"]["changes"]
+
+    @property
+    def last_row_id(self):
+        return self["meta"]["last_row_id"]
+
+    @property
+    def rows(self) -> list[dict]:
+        return self["results"]
+
+
 class Database:
-    """``env.<binding>`` for a shared SQLite database (D1-style)."""
+    """``env.<binding>`` for a shared SQLite database (D1-compatible)."""
 
     def __init__(self, binding: str, database_id: str, transport: Transport):
         self._binding = binding
         self._database_id = database_id
         self._transport = transport
 
+    @property
+    def binding(self) -> str:
+        return self._binding
+
+    @property
+    def database_id(self) -> str:
+        return self._database_id
+
     def prepare(self, sql: str) -> "PreparedStatement":
         if not isinstance(sql, str) or not sql.strip():
             raise ValueError("prepare() needs a non-empty SQL string")
         return PreparedStatement(self, sql, ())
 
-    async def _call(self, op: str, statements: list["PreparedStatement"]) -> list[dict]:
-        payload = [{"sql": s.sql, "params": [_encode_param(v) for v in s.params]} for s in statements]
-        meta = await self._transport.call_database(self._binding, op, payload)
+    async def _call(self, op: str, statements: list[dict]) -> tuple[dict, bytes]:
+        import time
+
+        started = time.perf_counter()
+        meta, body = await self._transport.call_database(self._binding, op, statements)
         if meta["outcome"] != "committed":
             raise delivery_error(meta["outcome"], meta.get("error") or meta["outcome"], meta.get("request_id"))
-        return meta["result"]["results"]
+        meta["duration_ms"] = round((time.perf_counter() - started) * 1000, 3)
+        return meta, body
 
-    async def batch(self, statements: list["PreparedStatement"]) -> list["Result"]:
+    async def _statements(self, op: str, statements: list["PreparedStatement"]) -> list[D1Result]:
+        payload = [{"sql": s.sql, "params": [_encode_param(v) for v in s.params]} for s in statements]
+        meta, _ = await self._call(op, payload)
+        return [D1Result.from_wire(r, meta["duration_ms"]) for r in meta["result"]["results"]]
+
+    async def batch(self, statements: list["PreparedStatement"]) -> list[D1Result]:
         """Run statements in order in one transaction; any failure rolls back all."""
         statements = list(statements)
         for s in statements:
@@ -120,24 +190,25 @@ class Database:
                 raise ValueError("batch() statements must be prepared on this database")
         if not statements:
             return []
-        return [Result(r) for r in await self._call("batch", statements)]
+        return await self._statements("batch", statements)
+
+    async def exec(self, sql: str) -> _AttrDict:
+        """Run one or more unparameterised statements in one transaction.
+
+        Returns ``{"count": statements, "duration": ms}`` like D1's ``exec``.
+        """
+        if not isinstance(sql, str) or not sql.strip():
+            raise ValueError("exec() needs SQL")
+        meta, _ = await self._call("exec", [{"sql": sql, "params": []}])
+        return _AttrDict(count=meta["result"]["count"], duration=meta["duration_ms"])
+
+    async def dump(self) -> bytes:
+        """Return a consistent copy of the database file as bytes."""
+        _, body = await self._call("dump", [])
+        return body
 
     def __repr__(self) -> str:
         return f"<Database {self._binding} ({self._database_id})>"
-
-
-class Result:
-    """Result of one statement: rows, affected-row count and last row id."""
-
-    __slots__ = ("rows", "changes", "last_row_id")
-
-    def __init__(self, raw: dict):
-        self.rows = [_decode_row(r) for r in raw["rows"]]
-        self.changes = raw["changes"]
-        self.last_row_id = raw["last_row_id"]
-
-    def __repr__(self) -> str:
-        return f"<Result rows={len(self.rows)} changes={self.changes}>"
 
 
 class PreparedStatement:
@@ -153,18 +224,36 @@ class PreparedStatement:
             _encode_param(v)
         return PreparedStatement(self.db, self.sql, tuple(values))
 
-    async def first(self) -> dict | None:
-        (r,) = await self.db._call("first", [self])
-        return _decode_row(r["rows"][0]) if r["rows"] else None
+    async def first(self, column: str | None = None):
+        """The first row as a mapping (or one column of it), or ``None``."""
+        (r,) = await self.db._statements("first", [self])
+        if not r.results:
+            return None
+        row = r.results[0]
+        if column is None:
+            return row
+        if column not in row:
+            raise KeyError(f"column {column!r} is not in the result")
+        return row[column]
 
-    async def all(self) -> list[dict]:
-        (r,) = await self.db._call("all", [self])
-        return [_decode_row(row) for row in r["rows"]]
+    async def all(self) -> D1Result:
+        """All rows (bounded by the result limits) in a ``D1Result``."""
+        (r,) = await self.db._statements("all", [self])
+        return r
 
-    async def run(self) -> int:
-        """Execute one write; returns the affected-row count after commit."""
-        (r,) = await self.db._call("run", [self])
-        return r["changes"]
+    async def run(self) -> D1Result:
+        """Execute the statement; ``result.meta.changes`` is the affected-row count."""
+        (r,) = await self.db._statements("run", [self])
+        return r
+
+    async def raw(self, column_names: bool = False) -> list[list]:
+        """Rows as lists of values (with a header row when ``column_names``)."""
+        (r,) = await self.db._statements("all", [self])
+        columns = r.get("columns") or (list(r.results[0].keys()) if r.results else [])
+        out = [[row.get(c) for c in columns] for row in r.results]
+        if column_names:
+            out.insert(0, list(columns))
+        return out
 
     def __repr__(self) -> str:
         return f"<PreparedStatement {self.sql!r}>"

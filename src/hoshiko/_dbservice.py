@@ -184,6 +184,14 @@ class Database:
         """Run one D1-style call in a transaction. Returns (outcome, result, error)."""
         statements = header["statements"]
         op = header["op"]
+        if op == "exec":
+            if len(statements) != 1 or len(statements[0]["sql"]) > self.limits.max_sql_length:
+                return "rejected", None, "exec() takes one SQL script within the SQL length limit"
+            try:
+                parts = migrations.split_statements(statements[0]["sql"])
+            except migrations.MigrationError as exc:
+                return "query_error", None, str(exc)
+            statements = [{"sql": p, "params": []} for p in parts]
         if not statements:
             return "rejected", None, "no statements"
         for st in statements:
@@ -223,7 +231,8 @@ class Database:
                         rows.append(row)
                         if op == "first":
                             break
-                    results.append({"rows": rows, "changes": max(cur.rowcount, 0), "last_row_id": cur.lastrowid})
+                    results.append({"columns": cols, "rows": rows, "changes": max(cur.rowcount, 0),
+                                    "last_row_id": cur.lastrowid})
                 except sqlite3.Error as exc:
                     raise QueryFailure(self.auth.last_denial or str(exc)) from exc
                 finally:
@@ -256,7 +265,16 @@ class Database:
                 pass
             self._close()
             return outcome, None, f"commit failed: {exc}"
+        if op == "exec":
+            return "committed", {"count": len(results)}, None
         return "committed", {"results": results}, None
+
+    def dump(self) -> bytes:
+        conn = self._open()
+        data = conn.serialize()
+        if len(data) > proto.MAX_BODY:
+            raise ValueError(f"database is {len(data)} bytes; dump() is limited to {proto.MAX_BODY}")
+        return data
 
     # ------------------------------------------------------------ migrations
 
@@ -357,8 +375,9 @@ class Service:
         with self.send_lock:
             self.sock.sendall(frame)
 
-    def reply(self, call_id: str, outcome: str, error: str | None = None, result: dict | None = None) -> None:
-        self.send({"t": "result", "id": call_id, "outcome": outcome, "error": error, "result": result})
+    def reply(self, call_id: str, outcome: str, error: str | None = None, result: dict | None = None,
+              body: bytes = b"") -> None:
+        self.send({"t": "result", "id": call_id, "outcome": outcome, "error": error, "result": result}, body)
 
     def database(self, app_id: str, database_id: str) -> Database:
         key = (app_id, database_id)
@@ -397,6 +416,14 @@ class Service:
         if kind == "query":
             if deadline is not None and time.monotonic() > deadline:
                 self.reply(call_id, "rejected", "database queue deadline exceeded")
+                return
+            if header["op"] == "dump":
+                try:
+                    data = db.dump()
+                except (sqlite3.Error, ValueError) as exc:
+                    self.reply(call_id, "rejected", f"dump failed: {exc}")
+                    return
+                self.reply(call_id, "committed", None, {}, data)
                 return
             outcome, result, error = db.execute_call(header)
             self.reply(call_id, outcome, error, result)

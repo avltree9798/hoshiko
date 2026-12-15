@@ -12,7 +12,9 @@ import sys
 import traceback
 
 from . import _protocol as proto
+from ._asgi import AsgiAdapter
 from ._bindings import Database, Env, ObjectNamespace
+from ._env import set_env
 from ._child import ignore_interrupts, import_target, load_config, prepare_source, setup_logging, watch_liveness
 from ._limits import Limits
 from ._log import event
@@ -36,13 +38,22 @@ class Worker:
             bindings[binding] = ObjectNamespace(binding, spec["namespace_id"], self, self.limits.max_object_name_bytes)
         for binding, spec in manifest.get("databases", {}).items():
             bindings[binding] = Database(binding, spec["database_id"], self)
+        bindings.update(manifest.get("vars", {}))
         self.env = Env(bindings)
+        set_env(self.env)
         self.entry = None
+        self.asgi: AsgiAdapter | None = None
 
     def load(self) -> None:
-        entry = import_target(self.cfg["manifest"]["entrypoint"])
-        if not inspect.iscoroutinefunction(entry):
-            raise TypeError(f"{self.cfg['manifest']['entrypoint']} must be an async function")
+        manifest = self.cfg["manifest"]
+        entry = import_target(manifest["entrypoint"])
+        if manifest.get("interface", "fetch") == "asgi":
+            self.asgi = AsgiAdapter(entry, self.env, self.limits.max_response_body)
+        elif not inspect.iscoroutinefunction(entry):
+            raise TypeError(
+                f"{manifest['entrypoint']} must be an async function fetch(request, env); "
+                f"set interface = \"asgi\" in worker.toml for an ASGI application"
+            )
         self.entry = entry
         # Import object classes too, so import errors surface before activation.
         for spec in self.cfg["manifest"]["durable_objects"].values():
@@ -75,9 +86,8 @@ class Worker:
             request.body,
         )
 
-    async def call_database(self, binding: str, op: str, statements: list[dict]) -> dict:
-        meta, _ = await self._call({"t": "db_call", "binding": binding, "op": op, "statements": statements})
-        return meta
+    async def call_database(self, binding: str, op: str, statements: list[dict]) -> tuple[dict, bytes]:
+        return await self._call({"t": "db_call", "binding": binding, "op": op, "statements": statements})
 
     # ------------------------------------------------------------ requests
 
@@ -86,7 +96,10 @@ class Worker:
         task.hoshiko_request_id = h["request_id"]
         try:
             request = proto.request_from_wire(h["request"], body)
-            response = await self.entry(request, self.env)
+            if self.asgi is not None:
+                response = await self.asgi(request, self.env, h["request_id"])
+            else:
+                response = await self.entry(request, self.env)
             if not isinstance(response, Response):
                 raise TypeError(f"entry point must return a hoshiko.Response, not {type(response).__name__}")
             if len(response.body) > self.limits.max_response_body:
@@ -114,6 +127,16 @@ class Worker:
 
     async def run(self, sock: socket.socket) -> None:
         reader, self.writer = await asyncio.open_connection(sock=sock, limit=proto.MAX_HEADER)
+        if self.asgi is not None:
+            # Start-up runs before the worker reports ready, so a failing app
+            # fails activation and the previous deployment keeps serving.
+            try:
+                await self.asgi.startup()
+            except BaseException as exc:  # noqa: BLE001
+                proto.write_frame(self.writer, {"t": "ready", "ok": False,
+                                                "error": "".join(traceback.format_exception(exc))})
+                await self.writer.drain()
+                return
         proto.write_frame(self.writer, {"t": "ready", "ok": True, "pid": os.getpid()})
         await self.writer.drain()
         while True:
@@ -134,6 +157,11 @@ class Worker:
                 break
         for t in list(self.tasks):
             t.cancel()
+        if self.asgi is not None:
+            try:
+                await self.asgi.shutdown()
+            except Exception:  # noqa: BLE001
+                log.exception("ASGI lifespan shutdown failed")
 
 
 def main() -> None:

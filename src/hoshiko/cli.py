@@ -222,6 +222,83 @@ def cmd_restore(args) -> int:
         return 1
 
 
+# ---------------------------------------------------------------- project scaffolding
+
+_MINIMAL_WORKER = """name = "{name}"
+entrypoint = "app:fetch"
+python = "3.13"
+
+[vars]
+GREETING = "Hello from Hoshiko"
+
+[durable_objects.COUNTERS]
+class = "app:Counter"
+namespace_id = "{name}-counters-v1"
+"""
+
+_MINIMAL_APP = '''from hoshiko import DurableObject, Request, Response
+
+
+async def fetch(request: Request, env) -> Response:
+    parts = request.path.strip("/").split("/")
+    if parts == [""]:
+        return Response.text(env.GREETING)
+    if len(parts) == 2 and parts[0] == "counters" and parts[1]:
+        return await env.COUNTERS.get_by_name(parts[1]).fetch(request)
+    return Response.text("Not found", status=404)
+
+
+class Counter(DurableObject):
+    def fetch(self, request: Request) -> Response:
+        db = self.ctx.sql
+        db.execute("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY CHECK (id = 1), value INTEGER NOT NULL)")
+        if request.method == "POST":
+            db.execute("INSERT INTO counter VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET value = value + 1")
+        row = db.execute("SELECT value FROM counter").fetchone()
+        return Response.json({"value": row[0] if row else 0})
+'''
+
+_MINIMAL_LOCK = """# Hash-locked dependencies for `hoshiko deploy` (none yet). Generate it from requirements.txt, for example:
+#   uv pip compile requirements.txt --universal --generate-hashes -o requirements.lock
+"""
+
+
+def cmd_new(args) -> int:
+    if args.template == "kitsune":
+        try:
+            from kitsune.console.installer import create_project
+        except ImportError:
+            print("the kitsune template needs Kitsune: pip install kitsune-framework "
+                  "(or use --template minimal)", file=sys.stderr)
+            return 1
+        try:
+            target = create_project(args.name, Path(args.directory) if args.directory else None, hoshiko=True)
+        except ValueError as exc:
+            print(f"hoshiko new: {exc}", file=sys.stderr)
+            return 1
+    else:
+        import tomllib
+
+        from ._manifest import ManifestError, _validate
+
+        target = (Path(args.directory) if args.directory else Path.cwd()) / args.name
+        if target.exists() and any(target.iterdir()):
+            print(f"hoshiko new: {target} is not empty", file=sys.stderr)
+            return 1
+        try:
+            _validate(tomllib.loads(_MINIMAL_WORKER.format(name=args.name)), source="worker.toml")
+        except ManifestError as exc:
+            print(f"hoshiko new: {exc}", file=sys.stderr)
+            return 1
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "worker.toml").write_text(_MINIMAL_WORKER.format(name=args.name))
+        (target / "app.py").write_text(_MINIMAL_APP)
+        (target / "requirements.txt").write_text("")
+        (target / "requirements.lock").write_text(_MINIMAL_LOCK)
+    print(f"created {target}\n\n  cd {target}\n  hoshiko dev\n")
+    return 0
+
+
 # ---------------------------------------------------------------- parser
 
 
@@ -229,6 +306,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hoshiko", description="Native Python workers with SQLite Durable Objects")
     p.add_argument("--version", action="version", version=f"hoshiko {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
+
+    new = sub.add_parser("new", help="create a project (a Kitsune application by default)")
+    new.add_argument("name")
+    new.add_argument("--template", choices=["kitsune", "minimal"], default="kitsune",
+                     help="kitsune: a full Kitsune web application; minimal: a fetch handler and a Durable Object")
+    new.add_argument("--directory", help="parent directory (default: the current directory)")
+    new.set_defaults(func=cmd_new)
 
     dev = sub.add_parser("dev", help="serve the local project on loopback")
     dev.add_argument("project", nargs="?", default=".")

@@ -2,6 +2,9 @@ name = "lab"
 entrypoint = "app:fetch"
 python = "3.13"
 
+[vars]
+GREETING = "hello"
+
 [durable_objects.lab]
 class = "app:Lab"
 namespace_id = "lab-v1"

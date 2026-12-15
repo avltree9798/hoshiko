@@ -16,6 +16,15 @@ async def fetch(request: Request, env) -> Response:
     q = dict(request.query_params)
     if parts == ["impl"]:
         return Response.json({"impl": impl.IMPL, "pid": os.getpid()})
+    if parts == ["env"]:
+        import hoshiko
+
+        return Response.json({
+            "greeting": env.GREETING,
+            "same_env": hoshiko.get_env() is env,
+            "storage": hoshiko.storage_path(),
+            "storage_writable": os.access(hoshiko.storage_path(), os.W_OK),
+        })
     if len(parts) == 3 and parts[0] == "o":
         return await env.lab.get_by_name(parts[1]).fetch(request)
     if len(parts) == 3 and parts[0] == "db":
@@ -23,14 +32,14 @@ async def fetch(request: Request, env) -> Response:
         action = parts[2]
         pid = os.getpid()
         if action == "put":
-            n = await db.prepare("INSERT INTO items (k, v) VALUES (?, ?)").bind(q["k"], q["v"]).run()
-            return Response.json({"changes": n, "pid": pid})
+            r = await db.prepare("INSERT INTO items (k, v) VALUES (?, ?)").bind(q["k"], q["v"]).run()
+            return Response.json({"changes": r.meta.changes, "last_row_id": r.meta.last_row_id, "pid": pid})
         if action == "get":
             row = await db.prepare("SELECT k, v FROM items WHERE k = ?").bind(q["k"]).first()
             return Response.json({"row": row, "pid": pid})
         if action == "count":
-            rows = await db.prepare("SELECT count(*) AS n FROM items").all()
-            return Response.json({"n": rows[0]["n"]})
+            n = await db.prepare("SELECT count(*) AS n FROM items").first("n")
+            return Response.json({"n": n})
         if action == "batchfail":
             await db.batch([
                 db.prepare("INSERT INTO items (k, v) VALUES (?, ?)").bind(q["k"], "first"),
@@ -38,10 +47,10 @@ async def fetch(request: Request, env) -> Response:
             ])
             return Response.json({"unexpected": True})
         if action == "lost":
-            n = await db.prepare(
+            r = await db.prepare(
                 "INSERT INTO items (k, v) VALUES (?, ?) /*hoshiko-test:kill-after-commit*/"
             ).bind(q["k"], "lost").run()
-            return Response.json({"changes": n})
+            return Response.json({"changes": r.meta.changes})
         if action == "slow":
             await db.prepare(
                 "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) "
@@ -49,8 +58,17 @@ async def fetch(request: Request, env) -> Response:
             ).bind(int(q.get("n", "3000000"))).first()
             return Response.json({"ok": True})
         if action == "query":
-            rows = await db.prepare(q["sql"]).all()
+            result = await db.prepare(q["sql"]).all()
+            return Response.json({"rows": result.results})
+        if action == "exec":
+            r = await db.exec(request.text())
+            return Response.json({"count": r.count})
+        if action == "raw":
+            rows = await db.prepare("SELECT k, v FROM items ORDER BY k").raw(column_names=True)
             return Response.json({"rows": rows})
+        if action == "dump":
+            data = await db.dump()
+            return Response(data, headers={"content-type": "application/vnd.sqlite3"})
     return Response.text("not found", status=404)
 
 
@@ -80,7 +98,15 @@ class Lab(DurableObject):
         row = db.execute("SELECT value FROM counter WHERE id = 1").fetchone()
         return row[0] if row else 0
 
-    def fetch(self, request: Request) -> Response:
+    async def fetch(self, request: Request) -> Response:
+        if request.path.endswith("/async"):
+            import asyncio
+
+            await asyncio.sleep(0.01)
+            return Response.json({"value": self._incr(), "async": True})
+        return self._fetch(request)
+
+    def _fetch(self, request: Request) -> Response:
         action = request.path.strip("/").split("/")[2]
         q = dict(request.query_params)
         info = {"token": self.token, "pid": os.getpid(), "impl": impl.IMPL}
@@ -129,6 +155,16 @@ class Lab(DurableObject):
             self._incr()
             db.execute("INSERT INTO child (parent_id) VALUES (999)")
             return Response.json(dict(info, unexpected=True))
+        if action == "nested":
+            # A savepoint: the inner failure is undone, the outer write commits.
+            self._incr()
+            try:
+                with self.ctx.sql.transaction():
+                    self._incr()
+                    raise ValueError("undo the inner increment")
+            except ValueError:
+                pass
+            return Response.json(dict(info, value=self._value(), greeting=self.env.GREETING))
         if action == "txn":
             self.ctx.sql.execute(q.get("sql", "COMMIT"))
             return Response.json(dict(info, unexpected=True))

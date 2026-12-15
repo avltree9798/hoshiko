@@ -308,3 +308,14 @@ def test_health_and_status(servers, tmp_path):
     assert status["active"]["name"] == "lab" and status["ready"]
     s.stop()
     assert run_cli("health", "live", "--data-dir", str(data)).returncode == 1
+
+
+def test_async_handlers_savepoints_vars_and_storage(servers, tmp_path):
+    project = copy_app("lab", tmp_path / "lab")
+    s = dev(servers, project).start()
+    assert s.json("POST", "/o/as/async")[2] == {"value": 1, "async": True}
+    _, _, body = s.json("POST", "/o/as/nested")
+    assert body["value"] == 2 and body["greeting"] == "hello"
+    _, _, env = s.json("GET", "/env")
+    assert env["greeting"] == "hello" and env["same_env"] and env["storage_writable"]
+    assert env["storage"].startswith(str(project / ".hoshiko" / "storage"))

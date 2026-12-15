@@ -132,3 +132,19 @@ def test_migrations_in_dev(servers, tmp_path):
     (project / "migrations/store/0001_items.sql").write_text("CREATE TABLE items (k TEXT PRIMARY KEY);\n")
     r = run_cli("dev", str(project), "--port", "0", timeout=60)
     assert r.returncode == 1 and "edited" in r.stderr, r.stderr
+
+
+def test_d1_compatible_api(servers, tmp_path):
+    import sqlite3
+
+    project = copy_app("lab", tmp_path / "lab")
+    s = dev(servers, project).start()
+    status, _, body = s.json("POST", "/db/store/put?k=a&v=1")
+    assert body["changes"] == 1 and body["last_row_id"] == 1
+    status, _, body = s.json("POST", "/db/store/exec", body=b"INSERT INTO items VALUES ('b', '2'); INSERT INTO items VALUES ('c', '3');")
+    assert status == 200 and body["count"] == 2
+    assert s.json("GET", "/db/store/raw")[2]["rows"] == [["k", "v"], ["a", "1"], ["b", "2"], ["c", "3"]]
+    status, _, data = s.request("GET", "/db/store/dump")
+    copy = tmp_path / "dump.sqlite3"
+    copy.write_bytes(data)
+    assert sqlite3.connect(copy).execute("SELECT count(*) FROM items").fetchone()[0] == 3

@@ -16,7 +16,10 @@ def main() -> int:
     errors = []
     try:
         entry = import_target(manifest["entrypoint"])
-        if not inspect.iscoroutinefunction(entry):
+        if manifest.get("interface", "fetch") == "asgi":
+            if not callable(entry):
+                errors.append(f"entrypoint {manifest['entrypoint']} is not an ASGI application")
+        elif not inspect.iscoroutinefunction(entry):
             errors.append(f"entrypoint {manifest['entrypoint']} must be an async function")
     except Exception as exc:  # noqa: BLE001
         errors.append(f"cannot import entrypoint {manifest['entrypoint']}: {type(exc).__name__}: {exc}")
@@ -28,8 +31,6 @@ def main() -> int:
             continue
         if not (isinstance(cls, type) and issubclass(cls, DurableObject)):
             errors.append(f"{spec['class']} (binding {binding!r}) is not a hoshiko.DurableObject subclass")
-        elif inspect.iscoroutinefunction(cls.fetch):
-            errors.append(f"{spec['class']}.fetch must be synchronous")
     for e in errors:
         print(e, file=sys.stderr)
     return 1 if errors else 0

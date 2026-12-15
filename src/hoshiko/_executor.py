@@ -16,6 +16,7 @@ the executor died) from an unknown outcome (marker seen, no reply).
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import os
@@ -35,6 +36,7 @@ from ._child import (
     setup_logging,
     watch_liveness,
 )
+from ._env import set_env
 from ._limits import Limits
 from ._log import event
 from ._sdk import DurableObject, ObjectContext, ObjectId, Response, SqlError
@@ -45,10 +47,13 @@ log: logging.Logger
 
 
 class _Env:
-    """Objects receive an empty environment in v1 (bindings are HTTP-only)."""
+    """Objects see the deployment's vars; bindings are HTTP-only in v1."""
+
+    def __init__(self, variables: dict[str, str]):
+        self.__dict__.update(variables)
 
     def __repr__(self) -> str:
-        return "<hoshiko env (objects have no bindings in v1)>"
+        return f"<hoshiko object env {sorted(vars(self))}>"
 
 
 class IdentityMismatch(RuntimeError):
@@ -158,7 +163,9 @@ class Executor:
         self.version = config["version"]
         self.slots: dict[str, Slot] = {}
         self.classes: dict[str, type] = {}
-        self.env = _Env()
+        self.env = _Env(config["manifest"].get("vars", {}))
+        set_env(self.env)
+        self.loop = asyncio.new_event_loop()
         self.faults = faults()
 
     # ------------------------------------------------------------ start-up
@@ -168,8 +175,6 @@ class Executor:
             cls = import_target(spec["class"])
             if not (isinstance(cls, type) and issubclass(cls, DurableObject)):
                 raise TypeError(f"{spec['class']} is not a hoshiko.DurableObject subclass")
-            if inspect.iscoroutinefunction(cls.fetch):
-                raise TypeError(f"{spec['class']}.fetch must be synchronous (def, not async def)")
             self.classes[binding] = cls
 
     # ------------------------------------------------------------ main loop
@@ -287,9 +292,9 @@ class Executor:
                 slot.instance = cls(ctx, self.env)
             response = slot.instance.fetch(request)
             if inspect.isawaitable(response):
-                if hasattr(response, "close"):
-                    response.close()
-                raise TypeError("DurableObject.fetch must return a Response, not an awaitable")
+                # ``async def fetch`` runs to completion on this executor's own
+                # loop; the object still handles one invocation at a time.
+                response = self.loop.run_until_complete(response)
             if not isinstance(response, Response):
                 raise TypeError(f"DurableObject.fetch must return a hoshiko.Response, not {type(response).__name__}")
             if len(response.body) > self.limits.max_response_body:

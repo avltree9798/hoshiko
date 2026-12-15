@@ -119,6 +119,7 @@ async def spawn(
     config: dict,
     cwd: str | None = None,
     ready_timeout: float = 120.0,
+    extra_env: dict | None = None,
 ) -> tuple[Child, dict]:
     parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     child_fd = child_sock.fileno()
@@ -130,6 +131,10 @@ async def spawn(
     env["PYTHONPATH"] = str(runtime)
     env.pop("PYTHONHOME", None)
     env["PYTHONUNBUFFERED"] = "1"
+    env.update(extra_env or {})
+    extra_path = env.pop("HOSHIKO_EXTRA_PYTHONPATH", None)
+    if extra_path:
+        env["PYTHONPATH"] = str(runtime) + os.pathsep + extra_path
     try:
         proc = await asyncio.create_subprocess_exec(
             python,

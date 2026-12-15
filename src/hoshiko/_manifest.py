@@ -44,12 +44,16 @@ class Manifest:
     python: str
     durable_objects: dict[str, ObjectBinding] = field(default_factory=dict)
     databases: dict[str, DatabaseBinding] = field(default_factory=dict)
+    interface: str = "fetch"
+    vars: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
             "name": self.name,
             "entrypoint": self.entrypoint,
             "python": self.python,
+            "interface": self.interface,
+            "vars": dict(self.vars),
             "durable_objects": {
                 b.binding: {"class": b.class_target, "namespace_id": b.namespace_id}
                 for b in self.durable_objects.values()
@@ -84,7 +88,7 @@ def _target(value, what: str, source: str) -> str:
 
 
 def _validate(data: dict, *, source: str) -> Manifest:
-    known = {"name", "entrypoint", "python", "durable_objects", "databases"}
+    known = {"name", "entrypoint", "python", "interface", "vars", "durable_objects", "databases"}
     unknown = set(data) - known
     if unknown:
         raise ManifestError(f"{source}: unknown keys {sorted(unknown)}")
@@ -102,6 +106,10 @@ def _validate(data: dict, *, source: str) -> Manifest:
     running = f"{sys.version_info.major}.{sys.version_info.minor}"
     if running != python:
         raise ManifestError(f"{source}: manifest requires Python {python} but Hoshiko is running on {running}")
+
+    interface = data.get("interface", "fetch")
+    if interface not in ("fetch", "asgi"):
+        raise ManifestError(f"{source}: interface must be 'fetch' or 'asgi', got {interface!r}")
 
     objects: dict[str, ObjectBinding] = {}
     namespaces: dict[str, str] = {}
@@ -160,7 +168,20 @@ def _validate(data: dict, *, source: str) -> Manifest:
                 raise ManifestError(f"{source}: databases.{binding}.migrations must be a relative path inside the project")
         databases[binding] = DatabaseBinding(binding, database_id, mig)
 
-    return Manifest(name=name, entrypoint=entrypoint, python=python, durable_objects=objects, databases=databases)
+    raw_vars = data.get("vars", {})
+    if not isinstance(raw_vars, dict):
+        raise ManifestError(f"{source}: [vars] must be a table")
+    variables: dict[str, str] = {}
+    for key, value in raw_vars.items():
+        _check_binding(key, source)
+        if key in objects or key in databases:
+            raise ManifestError(f"{source}: var {key!r} has the same name as a binding")
+        if not isinstance(value, (str, int, float, bool)):
+            raise ManifestError(f"{source}: vars.{key} must be a string, number or boolean")
+        variables[key] = value if isinstance(value, str) else str(value).lower() if isinstance(value, bool) else str(value)
+
+    return Manifest(name=name, entrypoint=entrypoint, python=python, durable_objects=objects, databases=databases,
+                    interface=interface, vars=variables)
 
 
 def _check_binding(binding: str, source: str) -> None:

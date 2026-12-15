@@ -5,12 +5,24 @@ addresses a **Durable Object** by name, sends it a request, and the object keeps
 SQLite database. Only one handler runs at a time for a given object, and acknowledged writes survive
 eviction, upgrades and restarts. HTTP workers can also share named SQLite databases (D1-style).
 
+It follows the Cloudflare Workers model (a `fetch` entry point, an `env` of bindings, Durable Objects, a
+D1-compatible database API and `[vars]`) on ordinary CPython, so any wheel works. Applications are written
+with [Kitsune](https://github.com/avltree9798/kitsune), the default framework, and its ORM
+[Pyloquent](https://github.com/avltree9798/pyloquent), or as a bare `fetch` handler or any ASGI app.
+
 The full v1 specification is in [docs/SPEC.md](docs/SPEC.md).
 
 ## Quick start
 
 ```sh
-pip install -e .
+pip install -e . kitsune-framework
+hoshiko new shop && cd shop                          # a Kitsune application (--template minimal for a bare one)
+hoshiko dev                                          # http://127.0.0.1:8787
+```
+
+Or run the bare example:
+
+```sh
 hoshiko dev examples/counter
 curl -X POST http://127.0.0.1:8787/counters/blue   # {"value":1}
 curl -X POST http://127.0.0.1:8787/counters/blue   # {"value":2}
@@ -26,7 +38,11 @@ A project has a `worker.toml`, Python source and a hash-locked `requirements.loc
 ```toml
 name = "counter-service"
 entrypoint = "app:fetch"
+interface = "fetch"        # or "asgi": the entry point is an ASGI 3 application (with lifespan)
 python = "3.13"
+
+[vars]                     # plain-text environment values, read as env.GREETING
+GREETING = "hello"
 
 [durable_objects.counters]
 class = "app:Counter"
@@ -59,11 +75,47 @@ class Counter(DurableObject):
 | `env.<binding>.get_by_name(name)` | Returns a handle. No I/O, no database is created. Names are case-sensitive UTF-8, at most 1,024 encoded bytes. |
 | `await handle.fetch(request)` | Returns after the object's transaction commits. Raises `Rejected`, `RolledBack` or `OutcomeUnknown`. |
 | `self.ctx.sql.execute(sql, params)` | Bound parameters, `fetchone/fetchmany/fetchall`. Handles and cursors expire when the invocation ends. |
-| `db.prepare(sql).bind(*v)` | `await .first()` (mapping or `None`), `await .all()` (bounded list), `await .run()` (affected rows) |
-| `await db.batch([stmts])` | One transaction; any failure (`QueryError`) rolls back the whole batch. |
+| `with self.ctx.sql.transaction():` | A savepoint inside the invocation's transaction: an exception rolls back only the block. |
+| `DurableObject.fetch` | `def` or `async def`. |
+| `db.prepare(sql).bind(*v)` | As in D1: `await .first()` (row or `None`), `await .first("col")` (one value), `await .all()` and `await .run()` (a `D1Result` with `.results`, `.success` and `.meta.changes / .last_row_id / .duration / .rows_read / .rows_written`), `await .raw(column_names=False)` (lists) |
+| `await db.batch([stmts])` | One transaction; returns a list of `D1Result`. Any failure (`QueryError`) rolls back the whole batch. |
+| `await db.exec(sql)` | Runs `;`-separated statements without parameters; returns `{"count", "duration"}`. |
+| `await db.dump()` | The database as SQLite file bytes. |
+| `hoshiko.get_env()` | The current `env` from anywhere in the process (for frameworks that do not pass it along). |
+| `hoshiko.storage_path(*parts)` | The application's persistent directory (`HOSHIKO_STORAGE_DIR`), shared by versions. Use it for files; the deployment's source copy is replaced on upgrade. |
 
-Hoshiko owns every transaction. `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT`, `ATTACH`/`DETACH`, state-changing
-pragmas (other than `user_version`), `load_extension` and Hoshiko's `_hoshiko_*` tables are refused.
+An ASGI app receives the env in `scope["extensions"]["hoshiko"]["env"]` as well. Responses are buffered and
+subject to the response body limit; WebSockets and streaming are not part of v1.
+
+Hoshiko owns every transaction. `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT` (use `ctx.sql.transaction()`),
+`ATTACH`/`DETACH`, state-changing pragmas (other than `user_version`), `load_extension` and Hoshiko's
+`_hoshiko_*` tables are refused.
+
+### Kitsune and Pyloquent
+
+`hoshiko new NAME` runs `kitsune new NAME --hoshiko`: a Kitsune application with `interface = "asgi"`, a
+shared database bound as `DB` and Pyloquent's `hoshiko` driver as the default connection. Models then work
+unchanged; queries go through the database service and a Pyloquent transaction is sent as one atomic batch.
+
+- `python shokunin hoshiko:migrations` (or `pyloquent hoshiko:migrations`) compiles Pyloquent migrations into
+  the `NNNN_*.sql` files Hoshiko applies on activation. Compiled files are never renumbered or rewritten.
+- Inside a Durable Object, `pyloquent.hoshiko.object_manager(self.ctx)` runs models on the object's own
+  database, with transactions as savepoints:
+
+```python
+from pyloquent import use_manager
+from pyloquent.hoshiko import object_manager
+
+class Board(DurableObject):
+    async def fetch(self, request):
+        with use_manager(object_manager(self.ctx)):
+            note = await Note.create({"text": request.text()})
+        return Response.json({"id": note.id})
+```
+
+- Kitsune's `storage/` (logs, sessions, caches, uploads) maps to `hoshiko.storage_path()`.
+- `hoshiko dev` uses the current interpreter and keeps its `PYTHONPATH`, so source checkouts work; `hoshiko
+  deploy` installs `requirements.lock`, which must then include Kitsune, Pyloquent and their dependencies.
 
 If the entry point lets a delivery error escape, the response is 503 (`Rejected`) or 500 (others) with a
 `hoshiko-outcome` header. Every response carries `hoshiko-request-id`.
@@ -126,6 +178,7 @@ control/control.sqlite3  application IDs, deployments, active pointer
 deployments/<app>/vN/    src/, venv/, deployment.json
 objects/<app>/<hh>/<sha256>.sqlite3   one database + WAL per object identity
 databases/<app>/<sha256>.sqlite3      shared databases
+storage/<app>/                        the application's persistent files (HOSHIKO_STORAGE_DIR)
 locks/<hh>/<sha256>.lock              per-object ownership locks (never unlinked)
 run/manage.sock
 ```
@@ -171,8 +224,10 @@ identity, queue and execution times and outcome.
 |---|---|
 | `linux-amd64` | ubuntu-24.04, ubuntu-22.04 (glibc 2.35, declared minimum) |
 | `linux-arm64` | ubuntu-24.04-arm, ubuntu-22.04-arm (glibc 2.35, declared minimum) |
-| `darwin-arm64` | macos-15, macos-14 (declared minimum) |
+| `darwin-arm64` | macos-15 (declared minimum) |
 | `darwin-amd64` | macos-15-intel (declared minimum) |
+
+GitHub no longer offers macOS 14 runners, so macOS 15 is the tested minimum on both Mac targets.
 
 Hoshiko needs CPython 3.13 and SQLite 3.35 or later (checked at start-up, along with WAL and file locking
 in the data directory). Use local persistent storage, not a network file system.
@@ -188,5 +243,7 @@ The suite runs real supervisors and covers the section 10 acceptance criteria: t
 and restart, 1,000 concurrent first accesses, independent progress, rollback, executor death before
 commit, lost acknowledgement, supervisor recovery without overlap, upgrade continuity with crashes on
 both sides of the switch, failed activation, overload and cancellation, storage failure, backups,
-shared-database visibility/atomicity/operations, and a locked native wheel. Some tests use the
+shared-database visibility/atomicity/operations, a locked native wheel, ASGI apps, the D1-compatible
+API, and (when Kitsune and Pyloquent are installed, as in the CI `frameworks` job) a scaffolded Kitsune
+application using Pyloquent models on a shared database and inside Durable Objects. Some tests use the
 `HOSHIKO_TEST_FAULTS` environment variable for fault injection; never set it in production.

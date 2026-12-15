@@ -158,9 +158,40 @@ class SqlStorage:
         cur = self._run(self._conn.executemany, sql, rows)
         return SqlCursor(self, cur)
 
+    def transaction(self) -> "_Savepoint":
+        """A nested transaction (savepoint) inside the invocation's transaction.
+
+        ``with ctx.sql.transaction(): ...`` rolls back only its own writes if the
+        block raises. The invocation's outer transaction is still Hoshiko's.
+        """
+        self._check()
+        return _Savepoint(self)
+
     def invalidate(self) -> None:
         self._active = False
         self._conn = None
+
+
+class _Savepoint:
+    _counter = 0
+
+    def __init__(self, sql: SqlStorage):
+        _Savepoint._counter += 1
+        self._sql = sql
+        self._name = f"hoshiko_sp_{_Savepoint._counter}"
+
+    def __enter__(self) -> SqlStorage:
+        self._sql._check()
+        self._sql._conn.execute(f"SAVEPOINT {self._name}")
+        return self._sql
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._sql._check()
+        conn = self._sql._conn
+        if exc_type is not None:
+            conn.execute(f"ROLLBACK TO {self._name}")
+        conn.execute(f"RELEASE {self._name}")
+        return False
 
 
 class SqlCursor:

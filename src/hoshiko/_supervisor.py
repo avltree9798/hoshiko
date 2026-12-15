@@ -126,6 +126,21 @@ class Deployment:
             "limits": self.sup.limits.to_dict(),
         }
 
+    def _child_env(self) -> dict:
+        storage = self.sup.data.root / "storage" / self.app_id
+        storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env = {
+            "HOSHIKO_STORAGE_DIR": str(storage),
+            "HOSHIKO_APP": self.manifest.name,
+            "HOSHIKO_VERSION": str(self.version),
+            "HOSHIKO_DEPLOYMENT_KIND": self.kind,
+        }
+        if self.kind == "dev" and os.environ.get("PYTHONPATH"):
+            # `hoshiko dev` runs with the developer's interpreter, so source checkouts on
+            # PYTHONPATH stay importable (after the runtime, which spawn() puts first).
+            env["HOSHIKO_EXTRA_PYTHONPATH"] = os.environ["PYTHONPATH"]
+        return env
+
     async def _spawn(self, role: str, module: str) -> Child:
         child, _ = await spawn(
             role,
@@ -135,6 +150,7 @@ class Deployment:
             liveness=self.sup.liveness,
             config=self._config(role),
             cwd=str(self.source_dir),
+            extra_env=self._child_env(),
         )
         event(log, f"{role} started", pid=child.pid, version=self.version)
         return child
@@ -235,7 +251,7 @@ class Deployment:
         if spec is None:
             await self._reply(slot, h["id"], {"outcome": "rejected", "error": "unknown database binding", "request_id": rid})
             return
-        meta = await self.sup.dbservice.call(
+        meta, body = await self.sup.dbservice.call(
             {
                 "t": "query",
                 "app_id": self.app_id,
@@ -246,7 +262,7 @@ class Deployment:
         )
         meta = {k: v for k, v in meta.items() if k in ("outcome", "error", "result")}
         meta["request_id"] = rid
-        await self._reply(slot, h["id"], meta)
+        await self._reply(slot, h["id"], meta, body)
 
     # ------------------------------------------------------------ HTTP
 
@@ -339,9 +355,9 @@ class DbService:
         for call_id, (fut, committing) in list(self.pending.items()):
             if not fut.done():
                 if committing:
-                    fut.set_result({"outcome": "unknown", "error": "database service exited after starting to commit; the outcome is unknown and will not be replayed"})
+                    fut.set_result(({"outcome": "unknown", "error": "database service exited after starting to commit; the outcome is unknown and will not be replayed"}, b""))
                 else:
-                    fut.set_result({"outcome": "rolled_back", "error": "database service exited before commit"})
+                    fut.set_result(({"outcome": "rolled_back", "error": "database service exited before commit"}, b""))
         self.pending.clear()
         if self.closing:
             return
@@ -360,13 +376,13 @@ class DbService:
         elif h["t"] == "result":
             self.pending.pop(h["id"], None)
             if not entry[0].done():
-                entry[0].set_result(h)
+                entry[0].set_result((h, body))
 
-    async def call(self, header: dict) -> dict:
+    async def call(self, header: dict) -> tuple[dict, bytes]:
         if self.child is None or not self.child.alive:
-            return {"outcome": "rejected", "error": "database service is not available"}
+            return {"outcome": "rejected", "error": "database service is not available"}, b""
         if header["t"] == "query" and self.inflight >= self.sup.limits.max_database_queue * 4:
-            return {"outcome": "rejected", "error": "database service is overloaded"}
+            return {"outcome": "rejected", "error": "database service is overloaded"}, b""
         call_id = f"d{next(self.ids)}"
         fut = asyncio.get_running_loop().create_future()
         self.pending[call_id] = [fut, False]
@@ -377,14 +393,14 @@ class DbService:
         except (ConnectionError, OSError):
             self.pending.pop(call_id, None)
             self.inflight -= 1
-            return {"outcome": "rejected", "error": "database service is not available"}
+            return {"outcome": "rejected", "error": "database service is not available"}, b""
         try:
             return await fut
         finally:
             self.inflight -= 1
 
     async def control(self, header: dict) -> dict:
-        meta = await self.call(header)
+        meta, _ = await self.call(header)
         if meta["outcome"] != "committed":
             raise ManagementError(meta.get("error") or meta["outcome"])
         return meta.get("result") or {}
