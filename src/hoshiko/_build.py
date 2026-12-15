@@ -136,7 +136,7 @@ async def validate(python: str, runtime: Path, source_dir: Path, manifest: Manif
                 f"\nA deployment only has the packages in {LOCK_NAME}; the interpreter that runs "
                 "`hoshiko dev` is not used. Add the missing packages to the lock, for example:\n"
                 f"  uv pip compile requirements.txt --universal --python-version 3.13 "
-                f"--generate-hashes -o {LOCK_NAME}"
+                f"--only-binary :all: --generate-hashes -o {LOCK_NAME}"
             )
         raise BuildError(message)
 

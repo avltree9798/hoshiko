@@ -37,11 +37,12 @@ hoshiko d1 execute DB --command "SELECT title, reads FROM books"
 ## Deploy it to a server
 
 `hoshiko dev` uses the packages in your current environment, but a deployment gets a fresh virtual
-environment with only what `requirements.lock` lists. Generate the lock once (and again whenever
-`requirements.txt` changes), then deploy into a running `hoshiko serve`:
+environment with only what `requirements.lock` lists: the runtime packages from `requirements.txt`
+(`requirements-dev.txt` adds the test tools). The lock in this folder works on every Hoshiko target;
+regenerate it when `requirements.txt` changes, then deploy into a running `hoshiko serve`:
 
 ```sh
-uv pip compile requirements.txt --universal --python-version 3.13 --generate-hashes -o requirements.lock
+uv pip compile requirements.txt --universal --python-version 3.13 --only-binary :all: --generate-hashes -o requirements.lock
 hoshiko serve --data-dir ~/hoshiko-server                    # terminal 1
 hoshiko deploy . --data-dir ~/hoshiko-server                 # terminal 2
 python shokunin key:generate --show | hoshiko secret put APP_KEY --app bookshelf --data-dir ~/hoshiko-server
@@ -59,6 +60,7 @@ settings from Hoshiko's vars and secrets. Until `APP_KEY` is set, pages return 5
 ## Tests
 
 ```sh
+pip install -r requirements-dev.txt
 python -m pytest            # in-process Kitsune tests plus tests/test_hoshiko.py against a real server
 ```
 
