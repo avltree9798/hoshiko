@@ -58,7 +58,28 @@ def kitsune_missing() -> str | None:
         if not found:
             return (f"the dashboard needs {package} in the Python that runs `hoshiko serve` "
                     "(pip install 'hoshiko[console]')")
-    return None
+    return old_kitsune()
+
+
+KITSUNE_MIN = (0, 3, 0)
+
+
+def old_kitsune() -> str | None:
+    """Why the installed Kitsune is too old for Hoshiko, or None."""
+    from importlib import metadata
+
+    try:
+        version = metadata.version("kitsune-framework")
+    except metadata.PackageNotFoundError:
+        return None  # a source checkout on PYTHONPATH: assume it is current
+    parts = []
+    for piece in version.split(".")[:3]:
+        digits = "".join(itertools.takewhile(str.isdigit, piece))
+        parts.append(int(digits or 0))
+    if tuple(parts) >= KITSUNE_MIN:
+        return None
+    return (f"Kitsune {version} is installed, but Hoshiko needs kitsune-framework>=0.3.0: "
+            "pip install -U 'kitsune-framework>=0.3.0' (or pip install -e '.[console]' in the Hoshiko clone)")
 
 
 def host_site_paths() -> list[str]:

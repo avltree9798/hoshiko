@@ -506,6 +506,11 @@ def cmd_new(args) -> int:
             print("the kitsune template needs Kitsune: pip install kitsune-framework "
                   "(or use --template minimal)", file=sys.stderr)
             return 1
+        from ._console_host import old_kitsune
+
+        if problem := old_kitsune():
+            print(f"hoshiko new: {problem}", file=sys.stderr)
+            return 1
         try:
             target = create_project(args.name, Path(args.directory) if args.directory else None, hoshiko=True)
         except ValueError as exc:

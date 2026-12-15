@@ -371,3 +371,14 @@ def test_edit_and_deploy_from_the_dashboard(servers, tmp_path):
     body = _call(s.admin_url, "GET", "/api/workspace/file?app=lab&path=impl.py", token=token)[2]
     assert json.loads(body)["content"] == 'IMPL = "v3"\n'
     assert _call(s.admin_url, "GET", "/api/workspace?app=lab")[0] == 401
+
+
+def test_old_kitsune_is_reported(monkeypatch):
+    from importlib import metadata
+
+    from hoshiko._console_host import old_kitsune
+
+    monkeypatch.setattr(metadata, "version", lambda name: "0.2.0")
+    assert "kitsune-framework>=0.3.0" in old_kitsune()
+    monkeypatch.setattr(metadata, "version", lambda name: "0.3.1")
+    assert old_kitsune() is None
