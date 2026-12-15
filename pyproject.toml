@@ -27,6 +27,9 @@ hoshiko = "hoshiko.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+hoshiko = ["dashboard/*", "dashboard/monaco/**/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"

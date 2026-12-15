@@ -1,5 +1,6 @@
 # docker compose up -d
 # docker compose exec hoshiko hoshiko deploy /apps/counter --data-dir /data
+# docker compose exec hoshiko hoshiko token create laptop --data-dir /data   # then open http://127.0.0.1:8788
 services:
   hoshiko:
     build: .
@@ -7,6 +8,7 @@ services:
     init: true                    # reaps worker processes if the supervisor is killed
     ports:
       - "8787:8787"
+      - "127.0.0.1:8788:8788"     # admin dashboard: loopback only (plain HTTP); proxy it over HTTPS
     volumes:
       - hoshiko-data:/data        # deployments, databases, objects, secrets
       - ./examples:/apps:ro       # projects to deploy (point this at your own apps)

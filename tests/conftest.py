@@ -58,6 +58,7 @@ class Server:
         self.proc: subprocess.Popen | None = None
         self.url = ""
         self.port = 0
+        self.admin_url = ""
 
     def start(self, timeout: float = 60) -> "Server":
         self.log_fh = open(self.log_path, "ab")
@@ -71,11 +72,16 @@ class Server:
         )
         result: list[str] = []
 
+        want_admin = "--admin" in self.args
+
         def reader():
             for raw in self.proc.stdout:
                 line = raw.decode()
-                if "listening on" in line:
+                if "admin dashboard on" in line:
+                    self.admin_url = line.strip().rsplit(" ", 1)[-1]
+                elif "listening on" in line:
                     result.append(line.strip().rsplit(" ", 1)[-1])
+                if result and (self.admin_url or not want_admin):
                     break
 
         t = threading.Thread(target=reader, daemon=True)
