@@ -15,6 +15,25 @@ from typing import Any
 from hoshiko import _protocol as proto
 
 
+def hoshiko_value(name: str, default: Any = None) -> Any:
+    """A var or secret from this hoshi's env, before the process environment.
+
+    The server's own environment is passed to every hoshi, so a stray APP_KEY (even an empty one) in
+    the shell that started `hoshiko serve` would otherwise hide the dashboard's own key.
+    """
+    try:
+        from hoshiko import get_env
+
+        value = getattr(get_env(), name, None)
+    except RuntimeError:
+        value = None
+    if isinstance(value, str) and value:
+        return value
+    from kitsune.support import env
+
+    return env(name, default)
+
+
 class ServerError(Exception):
     """The server refused an operation; the message is safe to show."""
 
@@ -45,7 +64,7 @@ def _connect(path: str) -> socket.socket:
 
 
 async def call(op: str, body: bytes = b"", **fields: Any) -> dict:
-    path = os.environ.get("HOSHIKO_MANAGEMENT_SOCKET")
+    path = hoshiko_value("HOSHIKO_MANAGEMENT_SOCKET")
     if not path:
         raise ServerError("the dashboard is not running under `hoshiko serve --admin`")
     sock = _connect(path)

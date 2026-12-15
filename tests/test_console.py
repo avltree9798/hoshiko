@@ -70,7 +70,9 @@ def _console(servers, tmp_path):
     return s
 
 
-def test_owner_signs_up_then_invites(servers, tmp_path):
+def test_owner_signs_up_then_invites(servers, tmp_path, monkeypatch):
+    # The server's environment reaches every hoshi; a stray empty APP_KEY must not hide the console's key.
+    monkeypatch.setenv("APP_KEY", "")
     s = _console(servers, tmp_path)
     owner = Browser(s.admin_url)
     status, headers, _ = owner.request("GET", "/")
