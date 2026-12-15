@@ -138,6 +138,10 @@ outbound HTTP effects are outside these guarantees. Shared database calls follow
 
 ## Development features
 
+[examples/notes](examples/notes) uses every feature below, with
+[examples/gateway](examples/gateway) in front of it through a service binding; its README lists a
+command to try for each one.
+
 ### Bindings and events
 
 ```toml

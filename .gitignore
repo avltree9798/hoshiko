@@ -6,3 +6,4 @@ dist/
 .venv/
 .pytest_cache/
 .hoshiko/
+.dev.vars

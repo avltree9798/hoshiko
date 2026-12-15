@@ -161,11 +161,11 @@ def _readline(stream, timeout: float) -> str:
 # ---------------------------------------------------------------- WebSockets
 
 
-async def _ws_connect(port: int, host: str, protocol: str | None = None):
+async def _ws_connect(port: int, host: str, protocol: str | None = None, path: str = "/ws"):
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
     key = base64.b64encode(os.urandom(16)).decode()
     extra = f"Sec-WebSocket-Protocol: {protocol}\r\n" if protocol else ""
-    writer.write((f"GET /ws HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    writer.write((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                   f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n").encode())
     await writer.drain()
     head = await reader.readuntil(b"\r\n\r\n")
@@ -248,3 +248,40 @@ def test_duplicate_app_names_rejected(apps):
     r = run_cli("dev", str(apps / "backend"), str(apps / "backend2"), "--port", "0", "--data-dir",
                 str(apps / "dup"), timeout=60)
     assert r.returncode == 1 and "both define application 'backend'" in r.stderr
+
+
+# ---------------------------------------------------------------- examples
+
+
+def test_notes_example_tests_pass(tmp_path):
+    project = tmp_path / "notes"
+    shutil.copytree(APPS.parent.parent / "examples" / "notes", project)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "hoshiko.pytest_plugin",
+                        "tests"], capture_output=True, text=True, env=hoshiko_env(), cwd=project, timeout=180)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_gateway_example(tmp_path):
+    examples = APPS.parent.parent / "examples"
+    for name in ("gateway", "notes"):
+        shutil.copytree(examples / name, tmp_path / name)
+    (tmp_path / "notes" / ".dev.vars").write_text('ADMIN_TOKEN="dev-token"\n')
+    with DevServer(tmp_path / "gateway", tmp_path / "notes", data_dir=tmp_path / "data", env=hoshiko_env()) as s:
+        created = s.post("/api/notes", json={"title": "Hi", "body": "hello there"})
+        assert created.status == 201 and created.headers["x-served-by"] == "gateway"
+        note = s.get("/api/notes/1").json()
+        assert note["title"] == "Hi"
+        assert s.get("/api/admin/stats", headers={"authorization": "Bearer dev-token"}).status == 200
+        assert s.get("/", headers={"host": "notes.localhost"}).json() == {"site": "Hoshiko notes", "notes": 1}
+        reminder = s.post("/api/notes/1/remind", json={"in_seconds": 0})
+        assert reminder.status == 200 and reminder.json()["remind_at_ms"] > 0
+
+        async def ws():
+            reader, writer, head = await _ws_connect(s.port, "notes.localhost", path="/live")
+            assert head.startswith("HTTP/1.1 101")
+            assert await _recv(reader, writer) == (OP_TEXT, b"connected")
+            writer.write(encode_frame(OP_TEXT, b"hi", mask=True))
+            assert await _recv(reader, writer) == (OP_TEXT, b"HI")
+            writer.close()
+
+        asyncio.run(ws())

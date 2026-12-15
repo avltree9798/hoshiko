@@ -1,0 +1,2 @@
+# Local secrets for `hoshiko dev` (do not commit real values).
+ADMIN_TOKEN="dev-token"
