@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import signal
 import socket
 import sqlite3
@@ -33,6 +34,7 @@ from ._build import (
     validate,
 )
 from ._child import faults
+from ._console_host import CONSOLE_APP, SOCKET_VAR, Jobs, LogRing, host_site_paths
 from ._cron import Cron, parse_cron
 from ._http import HOP_BY_HOP, HttpError, encode_head, encode_response, read_request_with_continue, simple_response
 from ._limits import Limits
@@ -620,6 +622,10 @@ class Supervisor:
         self.server: asyncio.AbstractServer | None = None
         self.mgmt: asyncio.AbstractServer | None = None
         self.admin = None
+        self.jobs = Jobs()
+        self.console_problem: str | None = None
+        self.upload_tickets: dict[str, tuple[float, str | None, str | None]] = {}
+        self.log_ring = LogRing()
         self.dir_lock: FileLock | None = None
         self.control: ControlDB | None = None
         self.resources: ResourceStore | None = None
@@ -700,8 +706,33 @@ class Supervisor:
         self.admin = AdminServer(self, self.opts.admin_host, self.opts.admin_port, ssl_context=self.opts.admin_ssl,
                                  max_upload=self.opts.admin_max_upload)
         url = await self.admin.start()
+        self.log_ring.start()
+        self._spawn_bg(self.ensure_console())
         if self.opts.on_admin_ready:
             self.opts.on_admin_ready(url)
+
+    async def ensure_console(self) -> None:
+        """Deploy the bundled dashboard (a Kitsune hoshi) if it is missing or out of date."""
+        from ._console_host import console_digest, console_source, kitsune_missing, log_console_problem, new_secret_key
+
+        problem = kitsune_missing()
+        if problem:
+            self.console_problem = problem
+            log_console_problem(problem)
+            return
+        digest = "console:" + await asyncio.to_thread(console_digest)
+        current = next((i for i in self.control.active_all() if i["name"] == CONSOLE_APP), None)
+        if current is not None and current["source_digest"] == digest and CONSOLE_APP in self.apps:
+            return
+        app_id = self.control.application_id(CONSOLE_APP)
+        if "APP_KEY" not in self.control.secrets(app_id):
+            self.control.put_secret(app_id, "APP_KEY", new_secret_key())
+        try:
+            await self.deploy(console_source(), {"_console": True, "_digest": digest, "no_index": True},
+                              lambda msg: event(log, "dashboard: " + msg))
+        except MANAGEMENT_ERRORS as exc:
+            self.console_problem = f"the dashboard failed to start: {exc}"
+            log_console_problem(self.console_problem)
 
     async def _forever(self, loop_fn) -> None:
         """Run a background loop, restarting it (after logging) if it fails."""
@@ -785,6 +816,10 @@ class Supervisor:
 
     def _secrets_for(self, app_id: str, manifest: Manifest, project: Path | None = None) -> dict[str, str]:
         values = self.control.secrets(app_id)
+        if manifest.name == CONSOLE_APP:
+            values[SOCKET_VAR] = str(self.data.management_socket)
+            if self.opts.admin_ssl is not None:  # sign-in cookies only ever travel over TLS
+                values["SESSION_SECURE_COOKIE"] = "true"
         if project is not None:
             values.update(read_dev_vars(project / ".dev.vars"))
         taken = manifest.binding_names() | set(manifest.vars)
@@ -856,9 +891,12 @@ class Supervisor:
         async with self.deploy_lock:
             project = Path(project).resolve()
             manifest = load_manifest(project)
+            if manifest.name == CONSOLE_APP and not opts.get("_console"):
+                raise ManagementError(f"{CONSOLE_APP!r} is reserved for Hoshiko's dashboard; rename your hoshi")
             app_id = self.control.application_id(manifest.name)
             migrations = load_all_migrations(project, manifest)
-            version = self.control.create_deployment(app_id, source_digest(project), manifest.to_dict(), "build")
+            digest = opts.get("_digest") or source_digest(project)
+            version = self.control.create_deployment(app_id, digest, manifest.to_dict(), "build")
             ddir = self.data.deployment_dir(app_id, version)
             progress(f"building {manifest.name} version {version} for {target_name()}")
             try:
@@ -872,6 +910,7 @@ class Supervisor:
                     no_index=bool(opts.get("no_index")),
                     index_url=opts.get("index_url"),
                     progress=progress,
+                    host_paths=host_site_paths() if manifest.name == CONSOLE_APP and opts.get("_console") else None,
                 )
                 progress("validating in the deployment interpreter")
                 await validate(python, self.runtime, ddir / "src", manifest)
@@ -1104,9 +1143,13 @@ class Supervisor:
 
     # ------------------------------------------------------------ HTTP
 
+    def user_apps(self) -> dict[str, Deployment]:
+        """Active applications other than the dashboard."""
+        return {n: d for n, d in self.apps.items() if n != CONSOLE_APP}
+
     def is_ready(self) -> bool:
         return (
-            bool(self.apps)
+            bool(self.user_apps())
             and not self.paused
             and all(d.ready() for d in self.apps.values())
             and self.dbservice.child is not None
@@ -1114,8 +1157,8 @@ class Supervisor:
         )
 
     def route(self, host: str | None) -> Deployment | None:
-        """Pick the application for a request's host name."""
-        apps = list(self.apps.values())
+        """Pick the application for a request's host name (the dashboard is only on the admin port)."""
+        apps = [d for d in self.apps.values() if d.manifest.name != CONSOLE_APP]
         if len(apps) <= 1:
             return apps[0] if apps else None
         host = (host or "").lower().rstrip(".")
@@ -1193,7 +1236,7 @@ class Supervisor:
 
         dep = self.route(urlsplit(req.url).hostname)
         if dep is None:
-            if not self.apps:
+            if not self.user_apps():
                 return await reply(503, "No active deployment", [("retry-after", "1")])
             return await reply(404, "No application is routed for this host name")
         if dep.manifest.name in self.paused:
@@ -1321,7 +1364,7 @@ class Supervisor:
             frame = await proto.read_frame(reader)
             if frame is None:
                 return
-            req, _ = frame
+            req, body = frame
             if req.get("op") == "tail":
                 await self._tail(req, reader, writer)
                 return
@@ -1330,7 +1373,7 @@ class Supervisor:
                 proto.write_frame(writer, {"t": "progress", "msg": msg})
 
             try:
-                result = await self._mgmt_op(req, progress)
+                result = await self._mgmt_op(req, progress, body)
                 proto.write_frame(writer, {"t": "reply", "ok": True, "result": result})
             except MANAGEMENT_ERRORS as exc:
                 proto.write_frame(writer, {"t": "reply", "ok": False, "error": str(exc)})
@@ -1367,12 +1410,14 @@ class Supervisor:
             closed.cancel()
             log_unsubscribe(queue)
 
-    async def _mgmt_op(self, req: dict, progress) -> dict:
+    async def _mgmt_op(self, req: dict, progress, body: bytes = b"") -> dict:
         op = req.get("op")
+        if op and op.startswith(("workspace_", "job_")) or op in ("logs_since", "upload_ticket"):
+            return await self._console_op(op, req, body)
         if op == "health":
             return {"live": True, "ready": self.is_ready()}
         if op == "status":
-            apps = [d.describe() for d in self.apps.values()]
+            apps = [d.describe() for d in self.user_apps().values()]
             return {
                 "ready": self.is_ready(),
                 "url": self.url,
@@ -1381,7 +1426,7 @@ class Supervisor:
                 "apps": apps,
                 "deployments": [
                     dict(d, app=name) for app_id, name in self.control.applications()
-                    for d in self.control.deployments(app_id)
+                    if name != CONSOLE_APP for d in self.control.deployments(app_id)
                 ],
                 "queues": await asyncio.to_thread(self.resources.queue_depths),
             }
@@ -1426,6 +1471,87 @@ class Supervisor:
             return {"revoked": req.get("name")}
         raise ManagementError(f"unknown operation {op!r}")
 
+    # ------------------------------------------------------------ dashboard operations
+
+    def _workspace(self, app) -> "Workspace":
+        from ._workspace import Workspace
+
+        if not isinstance(app, str) or app not in self.user_apps():
+            raise ManagementError(f"application {app!r} is not active")
+        dep = self.apps[app]
+        ws = Workspace(self.data.root / "workspaces" / dep.app_id)
+        if not ws.exists:
+            ws.reset(dep.source_dir, dep.version)
+        return ws
+
+    async def _console_op(self, op: str, req: dict, body: bytes) -> dict:
+        from ._workspace import WorkspaceError
+
+        app = req.get("app")
+        try:
+            if op == "workspace_info":
+                ws = await asyncio.to_thread(self._workspace, app)
+                return {"app": app, "base_version": ws.base_version, "active_version": self.apps[app].version,
+                        "files": await asyncio.to_thread(ws.files)}
+            if op == "workspace_read":
+                ws = await asyncio.to_thread(self._workspace, app)
+                return {"path": req.get("path"), "content": await asyncio.to_thread(ws.read, req.get("path"))}
+            if op == "workspace_write":
+                ws = await asyncio.to_thread(self._workspace, app)
+                await asyncio.to_thread(ws.write, req.get("path"), req.get("content"))
+                return {"saved": req.get("path")}
+            if op == "workspace_delete":
+                ws = await asyncio.to_thread(self._workspace, app)
+                await asyncio.to_thread(ws.delete, req.get("path"))
+                return {"deleted": req.get("path")}
+            if op == "workspace_reset":
+                ws = await asyncio.to_thread(self._workspace, app)
+                dep = self.apps[app]
+                await asyncio.to_thread(ws.reset, dep.source_dir, dep.version)
+                return {"base_version": dep.version}
+        except WorkspaceError as exc:
+            raise ManagementError(str(exc)) from None
+        if op == "upload_ticket":
+            ticket = secrets.token_urlsafe(32)
+            now = time.monotonic()
+            self.upload_tickets = {t: v for t, v in self.upload_tickets.items() if v[0] > now}
+            self.upload_tickets[ticket] = (now + 300, req.get("by"), req.get("index_url") or None)
+            return {"url": f"/upload/{ticket}"}
+        if op == "logs_since":
+            return self.log_ring.since(int(req.get("after") or 0), req.get("app") or None)
+        if op == "job_poll":
+            job = self.jobs.get(req.get("id") or "")
+            if job is None:
+                raise ManagementError("no such job (jobs are kept for an hour)")
+            return job.view(int(req.get("after") or 0))
+        if op == "job_deploy":
+            if self.dev:
+                raise ManagementError("`hoshiko dev` serves the local project; use `hoshiko serve` for deployments")
+            opts = {"index_url": req.get("index_url") or None}
+            if req.get("source") == "workspace":
+                ws = await asyncio.to_thread(self._workspace, app)
+
+                def done(job):
+                    if job.ok and job.result["name"] == app:
+                        ws.set_base(job.result["version"])
+
+                job = self.jobs.start("deploy", lambda progress: self.deploy(ws.src, opts, progress), done)
+            else:
+                from ._admin import AdminError, _remove_tree, extract_project
+
+                work = self.data.root / "uploads" / uuid.uuid4().hex
+                try:
+                    project = await asyncio.to_thread(extract_project, body, work)
+                except AdminError as exc:
+                    await asyncio.to_thread(_remove_tree, work)
+                    raise ManagementError(exc.message) from None
+                job = self.jobs.start("deploy", lambda progress: self.deploy(project, opts, progress),
+                                      lambda job: _remove_tree(work))
+            event(log, "deploy job started", job=job.id, source=req.get("source") or "upload",
+                  by=req.get("by"))
+            return {"job": job.id}
+        raise ManagementError(f"unknown operation {op!r}")
+
     async def rollback(self, app: str | None, version, progress) -> dict:
         """Re-activate an earlier built version of an application."""
         if self.dev:
@@ -1461,11 +1587,12 @@ class Supervisor:
                 if app in (dep.manifest.name, dep.app_id):
                     return dep
             raise ManagementError(f"application {app!r} is not active in this data directory")
-        if not self.apps:
+        apps = self.user_apps()
+        if not apps:
             raise ManagementError("there is no active deployment")
-        if len(self.apps) > 1:
-            raise ManagementError(f"several applications are active ({', '.join(sorted(self.apps))}); pass --app")
-        return next(iter(self.apps.values()))
+        if len(apps) > 1:
+            raise ManagementError(f"several applications are active ({', '.join(sorted(apps))}); pass --app")
+        return next(iter(apps.values()))
 
     async def _db_execute(self, req: dict) -> dict:
         dep = self._require_active(req.get("app"))

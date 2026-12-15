@@ -1,0 +1,17 @@
+{% extends "auth/_card.html" %}
+{% block title %}Sign in · Hoshiko{% endblock %}
+{% block card %}
+<form method="post" action="/login" class="auth">
+  {{ csrf_field() }}
+  <p class="hint">Sign in to manage the hoshi on this server.</p>
+  <label for="email">Email</label>
+  <input type="email" id="email" name="email" value="{{ old('email', '') }}" autocomplete="username" required autofocus>
+  <label for="password">Password</label>
+  <input type="password" id="password" name="password" autocomplete="current-password" required>
+  <label class="check"><input type="checkbox" name="remember" value="1"> Keep me signed in on this device</label>
+  {% if errors.has('email') %}<div class="error">{{ errors.first('email') }}</div>{% endif %}
+  {% if errors.has('password') %}<div class="error">{{ errors.first('password') }}</div>{% endif %}
+  <div class="actions"><button class="btn primary" type="submit">Sign in</button></div>
+  <p class="hint">New here? Ask someone on this server for an invite link.</p>
+</form>
+{% endblock %}

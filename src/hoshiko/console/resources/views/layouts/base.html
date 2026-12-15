@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{ csrf_token() }}">
+<title>{% block title %}Hoshiko{% endblock %}</title>
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/dashboard.css">
+{% block head %}{% endblock %}
+</head>
+<body>
+{% block body %}
+<div class="shell">
+  <nav class="side">
+    <div class="brand"><img src="/static/favicon.svg" alt="">Hoshiko</div>
+    <a class="nav{% if page == 'overview' %} on{% endif %}" data-view="overview" href="/#/">Overview</a>
+    <a class="nav" data-view="deploy" href="/#/deploy">Deploy</a>
+    <a class="nav" data-view="logs" href="/#/logs">Live logs</a>
+    <h4>Hoshi</h4>
+    <div id="hoshi-nav">{% if page != 'overview' %}<a class="nav" href="/">See all on Overview</a>{% endif %}</div>
+    <h4>Account</h4>
+    <a class="nav{% if page == 'team' %} on{% endif %}" href="/team">Team</a>
+    <a class="nav{% if page == 'tokens' %} on{% endif %}" href="/tokens">API tokens</a>
+    <div class="spacer"></div>
+    <div class="who">
+      Signed in as {{ user.name }}<br><span class="mono">{{ user.email }}</span>{% if user.is_owner %} · owner{% endif %}
+      <form method="post" action="/logout">{{ csrf_field() }}<button class="btn small" type="submit">Sign out</button></form>
+    </div>
+  </nav>
+  <main id="app">{% block content %}{% endblock %}</main>
+</div>
+{% endblock %}
+{% block scripts %}{% endblock %}
+</body>
+</html>

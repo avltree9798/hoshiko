@@ -89,6 +89,7 @@ async def build_environment(
     no_index: bool,
     index_url: str | None,
     progress: Callable[[str], None],
+    host_paths: list[str] | None = None,
 ) -> str:
     requirements = check_lock(lock)
     venv = deploy_dir / "venv"
@@ -96,6 +97,12 @@ async def build_environment(
     code, out = await _run([python, "-m", "venv", str(venv)])
     if code:
         raise BuildError(f"could not create the virtual environment:\n{out[-4000:]}")
+    if host_paths:
+        # Hoshiko's own dashboard uses the Kitsune installed next to Hoshiko (`pip install 'hoshiko[console]'`),
+        # wherever that is: a virtual environment, the system, or PYTHONPATH during development.
+        site_dir = venv / "lib" / f"python{sys.version_info.major}.{sys.version_info.minor}" / "site-packages"
+        site_dir.mkdir(parents=True, exist_ok=True)
+        (site_dir / "hoshiko-host.pth").write_text("".join(f"{p}\n" for p in host_paths))
     vpython = str(venv / "bin" / "python")
     code, out = await _run([vpython, "-c", "import sys, json; print(json.dumps(list(sys.version_info[:2])))"])
     if code or json.loads(out.strip().splitlines()[-1]) != [3, 13]:

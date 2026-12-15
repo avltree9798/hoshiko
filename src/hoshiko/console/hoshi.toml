@@ -1,0 +1,23 @@
+# Hoshiko Console: the dashboard, a Kitsune application that Hoshiko deploys as the reserved hoshi
+# "hoshiko-console" when `hoshiko serve --admin` is on. It is served only on the admin port.
+name = "hoshiko-console"
+entrypoint = "bootstrap.app:app"
+interface = "asgi"
+python = "3.13"
+
+[vars]
+APP_NAME = "Hoshiko"
+APP_ENV = "production"
+APP_DEBUG = "false"
+DB_CONNECTION = "hoshiko"
+SESSION_DRIVER = "database"
+SESSION_LIFETIME = "720"
+CACHE_STORE = "file"
+LOG_CHANNEL = "null"
+QUEUE_CONNECTION = "sync"
+MAIL_MAILER = "log"
+
+# Users, invites and sessions.
+[databases.DB]
+database_id = "hoshiko-console"
+migrations = "database/hoshiko"

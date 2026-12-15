@@ -1,0 +1,40 @@
+{% extends "layouts/base.html" %}
+{% set page = "tokens" %}
+{% block title %}API tokens · Hoshiko{% endblock %}
+{% block content %}
+<div class="head"><div><h1>API tokens</h1><div class="sub">For <code>hoshiko deploy --remote</code> and the other remote commands, from your terminal or CI.</div></div></div>
+{% if session('status') %}<div class="okmsg">{{ session('status') }}</div>{% endif %}
+{% if error %}<div class="error">{{ error }}</div>{% endif %}
+{% if new_token %}
+<div class="panel">
+  <h2>Your new token</h2>
+  <p class="hint">Copy it now. It is shown only once; the server keeps only a hash of it.</p>
+  <pre class="snippet">export HOSHIKO_TOKEN={{ new_token }}
+hoshiko deploy --remote {{ admin_url }}</pre>
+</div>
+{% endif %}
+<div class="panel">
+  <h2>Create a token</h2>
+  <form method="post" action="/tokens" class="row">
+    {{ csrf_field() }}
+    <div><label for="label">Name (for example laptop or github-actions)</label><input type="text" id="label" name="label" maxlength="40" required></div>
+    <button class="btn primary" type="submit">Create token</button>
+  </form>
+  {% if errors.has('label') %}<div class="error">{{ errors.first('label') }}</div>{% endif %}
+</div>
+<div class="panel">
+  <h2>Your tokens</h2>
+  {% if tokens %}
+  <table>
+    <thead><tr><th>Name</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+    <tbody>
+    {% for t in tokens %}
+      <tr><td class="mono">{{ t.label }}</td><td>{{ t.created }}</td><td>{{ t.last_used or "never" }}</td>
+        <td><form method="post" action="/tokens/revoke" class="inline">{{ csrf_field() }}<input type="hidden" name="label" value="{{ t.label }}"><button class="btn small danger" type="submit">Revoke</button></form></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% else %}<p class="empty">You have no tokens yet.</p>{% endif %}
+  <p class="hint">Removing someone from the team revokes their tokens too. Tokens made with <code>hoshiko token create</code> on the server are not listed here.</p>
+</div>
+{% endblock %}

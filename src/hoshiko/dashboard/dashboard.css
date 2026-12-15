@@ -183,3 +183,16 @@ label { display: block; font-size: 12px; color: var(--muted); font-weight: 600; 
   .side { position: static; height: auto; }
   main { padding: 20px; }
 }
+
+/* account pages (served by the console hoshi) */
+input[type=email] {
+  width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); outline: none;
+}
+input[type=email]:focus { border-color: var(--accent); }
+label.check { display: flex; gap: 8px; align-items: center; font-weight: 400; color: var(--ink); font-size: 13px; }
+form.auth .actions { margin-top: 16px; }
+form.auth p.hint { margin: 10px 0; }
+form.inline { display: inline; margin: 0; }
+.side .who form { margin-top: 8px; }
+.mono { font-family: var(--mono); }
+h2.gap { margin-top: 22px; }

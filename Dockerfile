@@ -23,7 +23,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /opt/hoshiko
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install . && rm -rf /opt/hoshiko/src /opt/hoshiko/build
+RUN pip install ".[console]" && rm -rf /opt/hoshiko/src /opt/hoshiko/build
 
 # The supervisor and every `hoshiko` management command must run as the same user:
 # the management socket only accepts its own user.

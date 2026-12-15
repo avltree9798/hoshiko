@@ -20,6 +20,7 @@ import pytest
 from conftest import copy_app, hoshiko_env, run_cli
 
 from hoshiko._admin import AdminError, check_token, extract_project, new_token
+from hoshiko._console_host import LogRing
 from hoshiko._remote import pack_project
 from hoshiko._storage import ControlDB
 
@@ -46,6 +47,24 @@ def _zip(entries: dict[str, bytes]) -> bytes:
         for name, data in entries.items():
             zf.writestr(name, data)
     return buf.getvalue()
+
+
+def test_log_ring_returns_recent_entries_then_new_ones():
+    ring = LogRing(size=10)
+    assert ring.since(0, None) == {"entries": [], "last": 0}
+    for i in range(1, 8):
+        ring.entries.append((i, {"msg": str(i), "app": "hoshiko-console" if i == 3 else "a"}))
+    first = ring.since(0, None, limit=3)
+    assert [e["msg"] for e in first["entries"]] == ["5", "6", "7"] and first["last"] == 7
+    assert [e["msg"] for e in ring.since(1, None)["entries"]] == ["2", "4", "5", "6", "7"]
+    assert [e["msg"] for e in ring.since(1, "hoshiko-console")["entries"]] == ["3"]
+
+
+def test_extract_accepts_a_dot_root(tmp_path):
+    dot = tarfile.TarInfo(".")
+    dot.type = tarfile.DIRTYPE
+    root = extract_project(_tar([dot, ("./hoshi.toml", b"x"), ("./app.py", b"")]), tmp_path / "a")
+    assert (root / "hoshi.toml").is_file()
 
 
 def test_extract_finds_project_root(tmp_path):
@@ -171,9 +190,12 @@ def test_code_editor_is_bundled(servers, tmp_path):
 def test_admin_requires_a_token(servers, tmp_path):
     data = tmp_path / "data"
     s = _admin(servers, data)
-    status, headers, body = _call(s.admin_url, "GET", "/")
-    assert status == 200 and b"dashboard.js" in body
+    status, headers, body = _call(s.admin_url, "GET", "/static/dashboard.js")
+    assert status == 200 and b"/console/api" in body
     assert "frame-ancestors 'none'" in headers["content-security-policy"]
+    # Every other page is the console hoshi: a sign-in redirect, or a "starting" page while it builds.
+    status, headers, _ = _call(s.admin_url, "GET", "/")
+    assert status in (302, 503) and "frame-ancestors 'none'" in headers["content-security-policy"]
     assert _call(s.admin_url, "GET", "/api/status")[0] == 401
     for path in ("/monaco/../_admin.py", "/monaco/vs/../../../_admin.py", "/monaco/vs/nope.js"):
         assert _call(s.admin_url, "GET", path)[0] == 404
@@ -326,7 +348,7 @@ def test_edit_and_deploy_from_the_dashboard(servers, tmp_path):
     status, _, body = _call(s.admin_url, "GET", "/api/workspace/file?app=lab&path=impl.py", token=token)
     assert json.loads(body)["content"] == 'IMPL = "v1"\n'
     assert _call(s.admin_url, "GET", "/api/workspace/file?app=lab&path=../../control/x", token=token)[0] == 400
-    assert _call(s.admin_url, "GET", "/api/workspace?app=nope", token=token)[0] == 404
+    assert _call(s.admin_url, "GET", "/api/workspace?app=nope", token=token)[0] == 400
 
     status, _, _ = _call(s.admin_url, "PUT", "/api/workspace/file", token=token,
                          body={"app": "lab", "path": "impl.py", "content": 'IMPL = "from-editor"\n'})

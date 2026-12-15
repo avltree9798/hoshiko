@@ -25,6 +25,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
+import html
 import io
 import json
 import logging
@@ -47,7 +48,6 @@ from ._log import event
 from ._log import subscribe as log_subscribe
 from ._log import unsubscribe as log_unsubscribe
 from ._manifest import LEGACY_MANIFEST_NAME, MANIFEST_NAME
-from ._workspace import Workspace, WorkspaceError
 
 if TYPE_CHECKING:
     from ._supervisor import Supervisor
@@ -64,18 +64,20 @@ FAILURE_WINDOW = 300.0
 MAX_FAILURES = 20
 
 _STATIC = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
-    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
-    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/static/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/static/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+    "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/favicon.ico": ("favicon.svg", "image/svg+xml"),
 }
+_DROP_RESPONSE_HEADERS = {"content-security-policy", "x-frame-options", "x-content-type-options", "referrer-policy",
+                          "cache-control"}
 
 MONACO_VERSION = "0.52.2"  # bundled in hoshiko/dashboard/monaco by scripts/vendor_monaco.py
 
 # The code editor (Monaco, the editor of VS Code) adds style elements at run time and runs its language
 # services in web workers created from blob: URLs. Everything is served from this server.
 _CSP = ("default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; "
-        "img-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'none'; "
+        "img-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; base-uri 'none'; form-action 'self'; "
         "frame-ancestors 'none'")
 
 
@@ -166,6 +168,8 @@ def _extract_tar(data: bytes, dest: Path) -> None:
         total = 0
         try:
             for m in tf:
+                if m.isdir() and not PurePosixPath(m.name).parts:
+                    continue  # "./", from `tar -czf project.tar.gz -C project .`
                 _safe_name(m.name)
                 if not (m.isfile() or m.isdir()):
                     raise AdminError(400, f"archives may hold only files and folders: {m.name!r}")
@@ -188,6 +192,8 @@ def _extract_zip(data: bytes, dest: Path) -> None:
         if len(infos) > MAX_ARCHIVE_FILES or sum(i.file_size for i in infos) > MAX_UNPACKED_BYTES:
             raise AdminError(413, "the archive unpacks to too much data")
         for info in infos:
+            if info.is_dir() and not PurePosixPath(info.filename).parts:
+                continue
             rel = _safe_name(info.filename)
             mode = info.external_attr >> 16
             if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR):  # 0: no Unix type recorded
@@ -212,6 +218,7 @@ class _Request:
         self.method = method
         parts = urlsplit(target)
         self.path = parts.path
+        self.target = target
         self.query = {k: v[-1] for k, v in parse_qs(parts.query).items()}
         self.headers = headers
         self.peer = peer
@@ -411,8 +418,10 @@ class AdminServer:
         if req.method == "GET" and req.path.startswith("/monaco/"):
             await self._monaco(req, writer, keep_alive)
             return keep_alive
+        if req.method == "POST" and req.path.startswith("/upload/"):
+            return await self._ticket_upload(req, reader, writer, keep_alive)
         if not req.path.startswith("/api/"):
-            raise AdminError(404, "not found")
+            return await self._proxy_console(req, reader, writer, keep_alive)
         self._authenticate(req)
         route = (req.method, req.path)
         if route == ("POST", "/api/deploy"):
@@ -438,6 +447,64 @@ class AdminServer:
                   app=req.query.get("app") or req.json().get("app"))
         return keep_alive
 
+    async def _ticket_upload(self, req: _Request, reader, writer, keep_alive: bool) -> bool:
+        """A project archive from the dashboard, authorised by a one-time ticket the dashboard issued."""
+        ticket = req.path[len("/upload/"):]
+        entry = self.sup.upload_tickets.pop(ticket, None)
+        if entry is None or entry[0] < time.monotonic():
+            raise AdminError(403, "this upload link has expired; start the upload again")
+        _, by, index_url = entry
+        await self._read_body(req, reader, writer, self.max_upload)
+        result = await self._op({"op": "job_deploy", "source": "upload", "by": by, "index_url": index_url}, body=req.body)
+        writer.write(_json_response(200, result, keep_alive=keep_alive))
+        await writer.drain()
+        return keep_alive
+
+    async def _proxy_console(self, req: _Request, reader, writer, keep_alive: bool) -> bool:
+        """Everything that is not the token API or a static file is the dashboard hoshi."""
+        from ._console_host import CONSOLE_APP
+
+        dep = self.sup.apps.get(CONSOLE_APP)
+        if dep is None or CONSOLE_APP in self.sup.paused:
+            problem = self.sup.console_problem
+            text = (f"The Hoshiko dashboard is unavailable: {problem}" if problem
+                    else "The Hoshiko dashboard is starting. This page refreshes by itself.")
+            page = (f"<!DOCTYPE html><html><head><meta charset=utf-8><title>Hoshiko</title>"
+                    f"{'' if problem else '<meta http-equiv=refresh content=2>'}</head>"
+                    f"<body style='font:15px system-ui;padding:40px'><p>{html.escape(text)}</p></body></html>")
+            writer.write(_response(503, page.encode(), "text/html; charset=utf-8", keep_alive=keep_alive))
+            await writer.drain()
+            return keep_alive
+        await self._read_body(req, reader, writer, self.max_upload)
+        scheme = "https" if self.ssl else "http"
+        host = req.headers.get("host") or f"{self.host}:{self.port}"
+        # Only the admin server sets forwarding headers: the dashboard trusts them for rate limits.
+        headers = [(k, v) for k, v in req.headers.items() if not k.startswith(("x-forwarded-", "x-real-ip"))]
+        headers.append(("x-forwarded-proto", scheme))
+        headers.append(("x-forwarded-for", req.peer))
+        rid = uuid.uuid4().hex
+        dep.inflight += 1
+        dep.drained.clear()
+        try:
+            meta, body = await dep.handle_http(rid, {"method": req.method, "url": f"{scheme}://{host}{req.target}",
+                                                     "headers": headers}, req.body)
+        finally:
+            dep.inflight -= 1
+            if dep.inflight == 0:
+                dep.drained.set()
+        if meta.get("outcome") in ("worker_exit", "unavailable") or meta.get("stream"):
+            raise AdminError(502, "the dashboard did not answer")
+        resp = meta["response"]
+        out = [(k, v) for k, v in resp["headers"]
+               if k.lower() not in _DROP_RESPONSE_HEADERS and k.lower() not in ("content-length", "connection",
+                                                                                 "transfer-encoding", "date")]
+        out.append(("content-length", str(len(body))))
+        if not keep_alive:
+            out.append(("connection", "close"))
+        writer.write(_head(resp["status"], out) + (b"" if req.method == "HEAD" else body))
+        await writer.drain()
+        return keep_alive
+
     async def _monaco(self, req: _Request, writer, keep_alive: bool) -> None:
         base = resources.files("hoshiko").joinpath("dashboard", "monaco")
         parts = req.path[len("/monaco/"):].split("/")
@@ -452,11 +519,11 @@ class AdminServer:
         writer.write(_head(200, headers).replace(b"cache-control: no-store", b"cache-control: max-age=86400") + body)
         await writer.drain()
 
-    async def _op(self, request: dict, progress=lambda msg: None) -> dict:
+    async def _op(self, request: dict, progress=lambda msg: None, body: bytes = b"") -> dict:
         from ._supervisor import MANAGEMENT_ERRORS
 
         try:
-            return await self.sup._mgmt_op(request, progress)
+            return await self.sup._mgmt_op(request, progress, body)
         except MANAGEMENT_ERRORS as exc:
             raise AdminError(400, str(exc)) from None
 
@@ -508,7 +575,12 @@ class AdminServer:
             raise AdminError(400, "`hoshiko dev` serves the local project; edit it there")
         body = req.json()
         app = body.get("app")
-        ws = await self._workspace(app)
+        from ._supervisor import ManagementError
+
+        try:
+            ws = await asyncio.to_thread(self.sup._workspace, app)
+        except ManagementError as exc:
+            raise AdminError(404, str(exc)) from None
         await self._run_deploy(req, writer, ws.src, {"index_url": body.get("index_url") or None},
                                on_success=lambda r: ws.set_base(r["version"]) if r["name"] == app else None)
 
@@ -559,39 +631,22 @@ class AdminServer:
 
     # ------------------------------------------------------------ workspaces
 
-    async def _workspace(self, app) -> Workspace:
-        if not isinstance(app, str) or app not in self.sup.apps:
-            raise AdminError(404, f"application {app!r} is not active")
-        dep = self.sup.apps[app]
-        ws = Workspace(self.sup.data.root / "workspaces" / dep.app_id)
-        if not ws.exists:
-            await asyncio.to_thread(ws.reset, dep.source_dir, dep.version)
-        return ws
-
     async def _workspace_api(self, req: _Request) -> dict:
         q = req.query
         body = req.json() if req.method in ("PUT", "POST") else {}
         app = q.get("app") or body.get("app")
-        ws = await self._workspace(app)
-        try:
-            match (req.method, req.path):
-                case ("GET", "/api/workspace"):
-                    return {"app": app, "base_version": ws.base_version, "active_version": self.sup.apps[app].version,
-                            "files": await asyncio.to_thread(ws.files)}
-                case ("GET", "/api/workspace/file"):
-                    return {"path": q.get("path"), "content": await asyncio.to_thread(ws.read, q.get("path"))}
-                case ("PUT", "/api/workspace/file"):
-                    await asyncio.to_thread(ws.write, body.get("path"), body.get("content"))
-                    return {"saved": body.get("path")}
-                case ("DELETE", "/api/workspace/file"):
-                    await asyncio.to_thread(ws.delete, q.get("path"))
-                    return {"deleted": q.get("path")}
-                case ("POST", "/api/workspace/reset"):
-                    dep = self.sup.apps[app]
-                    await asyncio.to_thread(ws.reset, dep.source_dir, dep.version)
-                    return {"base_version": dep.version}
-        except WorkspaceError as exc:
-            raise AdminError(400, str(exc)) from None
+        match (req.method, req.path):
+            case ("GET", "/api/workspace"):
+                return await self._op({"op": "workspace_info", "app": app})
+            case ("GET", "/api/workspace/file"):
+                return await self._op({"op": "workspace_read", "app": app, "path": q.get("path")})
+            case ("PUT", "/api/workspace/file"):
+                return await self._op({"op": "workspace_write", "app": app, "path": body.get("path"),
+                                       "content": body.get("content")})
+            case ("DELETE", "/api/workspace/file"):
+                return await self._op({"op": "workspace_delete", "app": app, "path": q.get("path")})
+            case ("POST", "/api/workspace/reset"):
+                return await self._op({"op": "workspace_reset", "app": app})
         raise AdminError(404, "not found")
 
     async def _logs(self, req: _Request, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

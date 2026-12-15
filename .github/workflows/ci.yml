@@ -62,7 +62,7 @@ jobs:
       - name: Test (fails if the Kitsune test is skipped)
         run: |
           set -o pipefail
-          python -m pytest -q -p no:cacheprovider -rs tests/test_frameworks.py | tee out.txt
+          python -m pytest -q -p no:cacheprovider -rs tests/test_frameworks.py tests/test_console.py | tee out.txt
           ! grep -qi skipped out.txt
 
   docker:
@@ -96,8 +96,10 @@ jobs:
           test "$(curl -s -X POST localhost:8787/counters/blue)" = '{"value":4}'
           docker exec hoshiko hoshiko status --data-dir /data
           # Remote deploy through the admin server, from the host, as a third version.
-          curl -sf localhost:8788/ | grep -q dashboard.js
-          curl -sf localhost:8788/dashboard.js > /dev/null
+          # The dashboard is a Kitsune hoshi deployed by the server itself; the first visitor creates the owner.
+          for i in $(seq 120); do test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8788/register)" = 200 && break; sleep 1; done
+          curl -sf localhost:8788/register | grep -q "becomes the owner"
+          curl -sf localhost:8788/static/dashboard.js > /dev/null
           curl -sf localhost:8788/monaco/vs/loader.js > /dev/null   # the code editor is bundled
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8788/api/status)" = 401
           export HOSHIKO_TOKEN="$(docker exec hoshiko hoshiko token create ci --data-dir /data)"

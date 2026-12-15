@@ -1,0 +1,51 @@
+{% extends "layouts/base.html" %}
+{% set page = "team" %}
+{% block title %}Team · Hoshiko{% endblock %}
+{% block content %}
+<div class="head"><div><h1>Team</h1><div class="sub">Everyone here can deploy and manage every hoshi on this server.</div></div></div>
+{% if session('status') %}<div class="okmsg">{{ session('status') }}</div>{% endif %}
+{% if new_link %}
+<div class="panel">
+  <h2>Invite link</h2>
+  <p class="hint">Send this link to the person you are inviting. It works once and expires in 7 days. It is shown only now.</p>
+  <pre class="snippet">{{ new_link }}</pre>
+</div>
+{% endif %}
+<div class="panel">
+  <h2>Members</h2>
+  <table>
+    <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Joined</th><th></th></tr></thead>
+    <tbody>
+    {% for m in members %}
+      <tr>
+        <td>{{ m.name }}</td><td class="mono">{{ m.email }}</td><td>{{ m.role }}</td><td>{{ (m.created_at|string)[:16] }} UTC</td>
+        <td>{% if user.is_owner and m.id != user.id %}
+          <form method="post" action="/team/members/{{ m.id }}/remove" class="inline">{{ csrf_field() }}<button class="btn small danger" type="submit">Remove</button></form>
+        {% endif %}</td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+<div class="panel">
+  <h2>Invite someone</h2>
+  <form method="post" action="/team/invites" class="row">
+    {{ csrf_field() }}
+    <div><label for="note">Note (optional, for example who it is for)</label><input type="text" id="note" name="note" maxlength="100"></div>
+    <button class="btn primary" type="submit">Create invite link</button>
+  </form>
+  {% if errors.has('note') %}<div class="error">{{ errors.first('note') }}</div>{% endif %}
+  {% if invites %}
+  <h2 class="gap">Open invites</h2>
+  <table>
+    <thead><tr><th>Note</th><th>Expires</th><th></th></tr></thead>
+    <tbody>
+    {% for i in invites %}
+      <tr><td>{{ i.note or "—" }}</td><td>{{ (i.expires_at|string)[:16] }} UTC</td>
+        <td><form method="post" action="/team/invites/{{ i.id }}/revoke" class="inline">{{ csrf_field() }}<button class="btn small" type="submit">Revoke</button></form></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  {% endif %}
+</div>
+{% endblock %}

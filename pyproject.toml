@@ -17,6 +17,8 @@ dependencies = []
 
 [project.optional-dependencies]
 test = ["pytest>=8"]
+# The dashboard (`hoshiko serve --admin`) is a Kitsune app with its accounts in D1.
+console = ["kitsune-framework>=0.3.0", "pyloquent>=0.7.0"]
 
 [project.scripts]
 hoshiko = "hoshiko.cli:main"
@@ -28,7 +30,7 @@ hoshiko = "hoshiko.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-hoshiko = ["dashboard/*", "dashboard/monaco/**/*"]
+hoshiko = ["dashboard/*", "dashboard/monaco/**/*", "console/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

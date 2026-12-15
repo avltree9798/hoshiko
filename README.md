@@ -39,8 +39,8 @@ git clone https://github.com/avltree9798/hoshiko.git
 cd hoshiko
 python3.13 -m venv .venv
 source .venv/bin/activate
-pip install -e .                    # the `hoshiko` command; add ".[test]" for the test suite
-pip install kitsune-framework       # optional: the default framework for `hoshiko new` (brings Pyloquent)
+pip install -e ".[console]"         # the `hoshiko` command and its dashboard; add ",test" for the tests
+pip install kitsune-framework       # (included in [console]) the default framework for `hoshiko new`
 hoshiko --version
 ```
 
@@ -79,15 +79,15 @@ From a clone with the virtual environment active (see [Installation](#installati
 # terminal 1: the server, with the dashboard on loopback
 hoshiko serve --data-dir ./data --admin 127.0.0.1:8788
 
-# terminal 2: an access token for the dashboard, then a first hoshi
-hoshiko token create me --data-dir ./data          # prints hsk_... once
+# terminal 2: a first hoshi
 hoshiko deploy examples/counter --data-dir ./data
 curl -X POST http://127.0.0.1:8787/counters/blue   # {"value":1}
 ```
 
-Open <http://127.0.0.1:8788>, sign in with the token, and you get the overview, versions and rollback,
-the code editor, secrets, the SQL console and live logs. Deploy more hoshi from the dashboard's Deploy
-page, from its Code tab, or from any terminal:
+Open <http://127.0.0.1:8788> and create your account: the first account on a server becomes its owner.
+You get the overview, versions and rollback, the code editor, secrets, the SQL console and live logs.
+Deploy more hoshi from the dashboard's Deploy page, from its Code tab, or from any terminal with an API
+token from the dashboard's API tokens page:
 
 ```sh
 export HOSHIKO_REMOTE=http://127.0.0.1:8788 HOSHIKO_TOKEN=hsk_...
@@ -101,12 +101,11 @@ next `hoshiko serve --data-dir ./data` brings the same hoshi back.
 
 ```sh
 docker compose up -d --build                                          # apps :8787, dashboard 127.0.0.1:8788
-docker compose exec hoshiko hoshiko token create me --data-dir /data  # prints hsk_... once
 docker compose exec hoshiko hoshiko deploy /apps/counter --data-dir /data
 curl -X POST http://127.0.0.1:8787/counters/blue
 ```
 
-Then open <http://127.0.0.1:8788> and sign in. `compose.yaml` mounts `examples/` as `/apps`; point that
+Then open <http://127.0.0.1:8788> and create the owner account. `compose.yaml` mounts `examples/` as `/apps`; point that
 volume at your own projects, or deploy from your machine with `hoshiko deploy --remote
 http://127.0.0.1:8788`. Data lives in the `hoshiko-data` volume, so `docker compose down` and `up` keep it.
 
@@ -404,7 +403,8 @@ management commands do, through the same build, validation and zero-downtime act
 ```sh
 # on the server
 hoshiko serve --data-dir /srv/hoshiko --admin 127.0.0.1:8788
-hoshiko token create laptop --data-dir /srv/hoshiko    # prints hsk_... once; store it like a password
+# then open the admin URL, create your account, and make an API token on the API tokens page
+# (or, without the browser: hoshiko token create laptop --data-dir /srv/hoshiko)
 
 # on your machine, in the project folder
 export HOSHIKO_REMOTE=https://deploy.example.com HOSHIKO_TOKEN=hsk_...
@@ -416,7 +416,22 @@ hoshiko d1 execute catalogue --app shop --command "SELECT count(*) FROM books"
 hoshiko rollback --app shop        # back to the previous version (or --version N)
 ```
 
-Open the admin URL in a browser and sign in with a token to get the dashboard:
+The dashboard is itself a Kitsune hoshi, `hoshiko-console`, that the server builds and runs for you
+(it needs `pip install 'hoshiko[console]'`, which the Docker image includes; without Kitsune the admin
+URL says what is missing, and the API keeps working). It does not appear in `hoshiko status` or take
+any of your routes. Its accounts, invites and sign-in sessions live in its own D1 database,
+`hoshiko-console`, in the data directory.
+
+- **Accounts**: the first person to open a new server's dashboard creates the owner account. After
+  that, sign-up needs an invite: Team → "Create invite link" makes a one-time link that expires in 7
+  days. Passwords (at least 10 characters) are stored as scrypt hashes. Five wrong passwords for an
+  email from one address lock it out for five minutes. The owner can remove people, which also revokes
+  their API tokens.
+- **API tokens**: each person makes their own on the API tokens page for `hoshiko deploy --remote`
+  and CI; a token is shown once. `hoshiko token create/list/revoke` on the server still works, for a
+  first token or for machines.
+
+Once signed in:
 
 - **Overview**: server readiness and every hoshi with its version, pools and latest build.
 - **Versions**: each build with its status and error, and one-click activation of an earlier version
@@ -457,10 +472,11 @@ Security:
   (`--admin-tls-cert cert.pem --admin-tls-key key.pem`; clients trust a private CA with `--cacert` or
   `HOSHIKO_CACERT`), or keep it on 127.0.0.1 behind an HTTPS reverse proxy, for example with Caddy:
   `deploy.example.com { reverse_proxy 127.0.0.1:8788 }`.
-- Twenty failed sign-ins from one address within five minutes block that address for the rest of the
-  window. Deploys, rollbacks and secret changes are logged with the token's name.
-- The dashboard keeps the token in the browser tab's session storage and sends it as a header (no
-  cookies, so no cross-site request forgery), and its pages forbid framing and inline scripts.
+- Twenty failed API token attempts from one address within five minutes block that address for the
+  rest of the window. Deploys, rollbacks and secret changes are logged with the token's name.
+- Dashboard sessions use an HttpOnly, SameSite=Strict cookie (Secure when the admin server has TLS),
+  every form and dashboard API call needs a CSRF token, and the pages forbid framing and inline
+  scripts. The dashboard reaches the server through its management socket, which only it is given.
 - Uploads are capped at 64 MiB (`--admin-max-upload MIB`). Archives may hold only regular files and
   folders, and paths that escape the project are rejected.
 - Secrets are still stored unencrypted in the data directory: protect it and its backups.
@@ -501,7 +517,8 @@ curl -X POST localhost:8787/counters/blue
 - The image also starts the admin server on port 8788 inside the container. Publish it only on the
   host's loopback (`-p 127.0.0.1:8788:8788`, as `compose.yaml` does) and put an HTTPS proxy in front to
   reach it from elsewhere; never publish it on a public interface, because inside the container it
-  speaks plain HTTP. Create a token with `docker exec hoshiko hoshiko token create NAME --data-dir /data`.
+  speaks plain HTTP. The first visitor creates the owner account; a token without the browser is
+  `docker exec hoshiko hoshiko token create NAME --data-dir /data`.
 
 ### Data directory
 

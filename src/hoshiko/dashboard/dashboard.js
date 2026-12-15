@@ -3,11 +3,11 @@
 // application names are data written by the applications themselves.
 "use strict";
 
-const TOKEN_KEY = "hoshiko.token";
 const root = document.getElementById("app");
-let session = null;
+const csrf = document.querySelector('meta[name="csrf-token"]').content;
+const session = { monaco: "/monaco/vs" };
 let status = null;
-let stopStream = null; // aborts the log or deploy stream of the current view
+let stopStream = null; // stops the polling or editor of the current view
 
 // ------------------------------------------------------------------ DOM
 
@@ -61,18 +61,16 @@ class ApiError extends Error {
   constructor(message, status) { super(message); this.status = status; }
 }
 
-function token() { return sessionStorage.getItem(TOKEN_KEY) || ""; }
-
-async function api(method, path, { query, json, body, signal } = {}) {
-  const url = new URL(path, location.origin);
+async function api(method, path, { query, json, body, signal, raw } = {}) {
+  const url = new URL(raw ? path : `/console/api${path}`, location.origin);
   for (const [k, v] of Object.entries(query || {})) if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, v);
-  const headers = { authorization: `Bearer ${token()}` };
+  const headers = { "x-csrf-token": csrf, accept: "application/json" };
   if (json !== undefined) { headers["content-type"] = "application/json"; body = JSON.stringify(json); }
-  const res = await fetch(url, { method, headers, body, signal });
-  if (res.status === 401) { signOut("Your token was not accepted. It may have been revoked."); throw new ApiError("unauthorised", 401); }
+  const res = await fetch(url, { method, headers, body, signal, credentials: "same-origin" });
+  if (res.status === 401 || res.status === 419) { location.href = "/login"; throw new ApiError("signed out", res.status); }
   if (!res.ok) {
     let msg = res.statusText;
-    try { msg = (await res.json()).error || msg; } catch (_) { /* not JSON */ }
+    try { const j = await res.json(); msg = j.error || j.message || msg; } catch (_) { /* not JSON */ }
     throw new ApiError(msg, res.status);
   }
   return res;
@@ -80,73 +78,41 @@ async function api(method, path, { query, json, body, signal } = {}) {
 
 async function apiJson(method, path, opts) { return (await api(method, path, opts)).json(); }
 
-async function* ndjson(res) {
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = "";
+// Follow a background job (a deploy) until it finishes, calling line() for each message.
+async function followJob(jobId, line, isStopped) {
+  let seen = 0;
   for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    let i;
-    while ((i = buf.indexOf("\n")) >= 0) {
-      const line = buf.slice(0, i).trim();
-      buf = buf.slice(i + 1);
-      if (line) yield JSON.parse(line);
-    }
+    if (isStopped()) return null;
+    const j = await apiJson("GET", `/jobs/${encodeURIComponent(jobId)}`, { query: { after: seen } });
+    for (const m of j.messages) line(m);
+    seen = j.count;
+    if (j.done) return j;
+    await new Promise((r) => setTimeout(r, 800));
   }
-}
-
-// ------------------------------------------------------------------ sign-in
-
-function signOut(message) {
-  sessionStorage.removeItem(TOKEN_KEY);
-  session = null;
-  renderLogin(message);
-}
-
-function renderLogin(message) {
-  if (stopStream) { stopStream(); stopStream = null; }
-  const input = h("input", { type: "password", id: "token", autocomplete: "off", placeholder: "hsk_…", spellcheck: "false" });
-  const err = h("div", { class: "error", hidden: !message }, message || "");
-  const form = h("form", {
-    onsubmit: async (e) => {
-      e.preventDefault();
-      sessionStorage.setItem(TOKEN_KEY, input.value.trim());
-      try { await start(); } catch (ex) { if (ex.status !== 401) { err.hidden = false; err.textContent = ex.message; } }
-    },
-  },
-    h("div", { class: "brand" }, h("img", { src: "/favicon.svg", alt: "" }), "Hoshiko"),
-    h("p", { class: "hint" }, "Sign in with an access token. Create one on the server with ",
-      h("code", {}, "hoshiko token create NAME"), "."),
-    h("label", { for: "token" }, "Access token"), input,
-    h("div", { class: "actions" }, h("button", { class: "btn primary", type: "submit" }, "Sign in")),
-    err);
-  root.replaceChildren(h("div", { class: "login" }, h("div", { class: "panel" }, form)));
-  input.focus();
 }
 
 // ------------------------------------------------------------------ shell
 
-async function refresh() { status = await apiJson("GET", "/api/status"); return status; }
+async function refresh() { status = await apiJson("GET", "/status"); renderNav(); return status; }
 
 function apps() { return status ? status.apps : []; }
 
-function shell(active, content) {
-  const link = (href, label, key, extra) =>
-    h("a", { class: `nav${active === key ? " on" : ""}`, href }, extra, label);
-  const side = h("nav", { class: "side" },
-    h("div", { class: "brand" }, h("img", { src: "/favicon.svg", alt: "" }), "Hoshiko"),
-    link("#/", "Overview", "overview"),
-    link("#/deploy", "Deploy", "deploy"),
-    link("#/logs", "Live logs", "logs"),
-    h("h4", {}, "Hoshi"),
-    apps().length ? apps().map((a) => link(`#/app/${encodeURIComponent(a.name)}`, a.name, `app:${a.name}`, h("span", { class: "dot" })))
-      : h("div", { class: "who" }, "Nothing deployed yet"),
-    h("div", { class: "spacer" }),
-    h("div", { class: "who" }, `Signed in with token “${session.token}”`, h("br"),
-      h("button", { class: "btn small", onclick: () => signOut() }, "Sign out")));
-  root.replaceChildren(h("div", { class: "shell" }, side, h("main", {}, content)));
+function renderNav() {
+  const nav = document.getElementById("hoshi-nav");
+  if (!nav) return;
+  const here = decodeURIComponent(location.hash);
+  nav.replaceChildren(...(apps().length ? apps().map((a) => h("a", {
+    class: `nav${here.startsWith(`#/app/${a.name}`) ? " on" : ""}`, href: `#/app/${encodeURIComponent(a.name)}` },
+  h("span", { class: "dot" }), a.name)) : [h("div", { class: "who" }, "Nothing deployed yet")]));
+  for (const a of document.querySelectorAll("[data-view]")) {
+    const v = a.getAttribute("data-view");
+    a.classList.toggle("on", (v === "overview" && (here === "" || here === "#/")) || (v !== "overview" && here.startsWith(`#/${v}`)));
+  }
+}
+
+function shell(_active, content) {
+  root.replaceChildren(...[content].flat());
+  renderNav();
 }
 
 function header(title, sub, ...actions) {
@@ -315,7 +281,7 @@ async function tabCode(app, body) {
 
   async function load() {
     try {
-      ws = await apiJson("GET", "/api/workspace", { query: { app: app.name } });
+      ws = await apiJson("GET", "/workspace", { query: { app: app.name } });
       banner.replaceChildren(ws.base_version !== ws.active_version ? h("div", { class: "notice" },
         `This editor holds the source of version ${ws.base_version}, but version ${ws.active_version} is active (deployed from elsewhere). `,
         h("button", { class: "btn small", onclick: () => reset() }, `Load version ${ws.active_version}`)) : "");
@@ -330,7 +296,7 @@ async function tabCode(app, body) {
   async function open(path) {
     try {
       if (!saved.has(path)) {
-        const r = await apiJson("GET", "/api/workspace/file", { query: { app: app.name, path } });
+        const r = await apiJson("GET", "/workspace/file", { query: { app: app.name, path } });
         saved.set(path, r.content);
       }
       current = path;
@@ -347,7 +313,7 @@ async function tabCode(app, body) {
     const content = path === current ? editor.value() : null;
     if (content === null || (!dirty.has(path) && saved.has(path))) return true;
     try {
-      await apiJson("PUT", "/api/workspace/file", { json: { app: app.name, path, content } });
+      await apiJson("PUT", "/workspace/file", { json: { app: app.name, path, content } });
       saved.set(path, content);
       dirty.delete(path);
       if (path === current) saveBtn.disabled = true;
@@ -361,7 +327,7 @@ async function tabCode(app, body) {
     const path = await prompt("New file", "Path inside the project, for example app/routes.py");
     if (!path) return;
     try {
-      await apiJson("PUT", "/api/workspace/file", { json: { app: app.name, path, content: "" } });
+      await apiJson("PUT", "/workspace/file", { json: { app: app.name, path, content: "" } });
       saved.set(path, "");
       await load();
       open(path);
@@ -373,7 +339,7 @@ async function tabCode(app, body) {
     const path = current;
     if (!await modal(`Delete ${path}?`, "It is removed from the editor's copy. The running version keeps it until you deploy.", "Delete", true)) return;
     try {
-      await apiJson("DELETE", "/api/workspace/file", { query: { app: app.name, path } });
+      await apiJson("DELETE", "/workspace/file", { query: { app: app.name, path } });
       editor.drop(path); saved.delete(path); dirty.delete(path);
       current = null; title.textContent = ""; delBtn.disabled = true; saveBtn.disabled = true;
       await load();
@@ -384,7 +350,7 @@ async function tabCode(app, body) {
     if (dirty.size && !await modal("Discard unsaved changes?", `${dirty.size} file(s) have unsaved changes.`, "Discard", true)) return;
     if (!await modal(`Load version ${ws.active_version}?`, "The editor's copy is replaced by the source of the active version. Saved but undeployed edits are lost.", "Replace", true)) return;
     try {
-      await apiJson("POST", "/api/workspace/reset", { json: { app: app.name } });
+      await apiJson("POST", "/workspace/reset", { json: { app: app.name } });
       for (const p of saved.keys()) editor.drop(p);
       saved.clear(); dirty.clear(); current = null; title.textContent = "";
       await load();
@@ -401,21 +367,19 @@ async function tabCode(app, body) {
     out.hidden = false;
     out.replaceChildren();
     const line = (text, cls) => { out.append(h("div", { class: `line ${cls || ""}` }, h("span", { class: "t" }, new Date().toLocaleTimeString()), text)); out.scrollTop = out.scrollHeight; };
-    const ctl = new AbortController();
+    let stopped = false;
     const prev = stopStream;
-    stopStream = () => { ctl.abort(); if (prev) prev(); };
+    stopStream = () => { stopped = true; if (prev) prev(); };
     try {
-      const res = await api("POST", "/api/workspace/deploy", { json: { app: app.name }, signal: ctl.signal });
-      for await (const item of ndjson(res)) {
-        if (item.t === "progress") line(item.msg);
-        else if (item.t === "result" && item.ok) {
-          line(`${item.result.name} version ${item.result.version} is live`, "done");
-          await refresh();
-          await load();
-        } else if (item.t === "result") line(item.error, "fail");
-      }
-    } catch (ex) { if (ex.name !== "AbortError") line(ex.message, "fail"); }
-    if (stopStream && !ctl.signal.aborted) stopStream = prev;
+      const { job } = await apiJson("POST", "/workspace/deploy", { json: { app: app.name } });
+      const j = await followJob(job, (m) => line(m), () => stopped);
+      if (j && j.ok) {
+        line(`${j.result.name} version ${j.result.version} is live`, "done");
+        await refresh();
+        await load();
+      } else if (j) line(j.error || "deploy failed", "fail");
+    } catch (ex) { line(ex.message, "fail"); }
+    if (!stopped) stopStream = prev;
     deployBtn.disabled = false;
   }
 
@@ -467,7 +431,7 @@ function tabVersions(app, body) {
           if (!ok) return;
           e.target.disabled = true;
           try {
-            await apiJson("POST", "/api/rollback", { json: { app: app.name, version: d.version } });
+            await apiJson("POST", "/rollback", { json: { app: app.name, version: d.version } });
             await refresh();
             route();
           } catch (ex) { msg.replaceChildren(errorBox(ex)); e.target.disabled = false; }
@@ -487,13 +451,13 @@ async function tabSecrets(app, body) {
   const value = h("textarea", { placeholder: "value", autocomplete: "off", spellcheck: "false", rows: 3 });
   async function load() {
     try {
-      const r = await apiJson("GET", "/api/secrets", { query: { app: app.name } });
+      const r = await apiJson("GET", "/secrets", { query: { app: app.name } });
       list.replaceChildren(r.secrets.length ? h("table", {}, h("tbody", {}, r.secrets.map((s) =>
         h("tr", {}, h("td", { class: "mono" }, s), h("td", { style: null }, h("button", {
           class: "btn small danger",
           onclick: async () => {
             if (!await modal(`Delete secret ${s}?`, `${app.name} restarts without it.`, "Delete", true)) return;
-            try { await apiJson("DELETE", "/api/secrets", { query: { app: app.name, name: s } }); load(); }
+            try { await apiJson("DELETE", "/secrets", { query: { app: app.name, name: s } }); load(); }
             catch (ex) { msg.replaceChildren(errorBox(ex)); }
           },
         }, "Delete")))))) : h("p", { class: "empty" }, "No secrets yet."));
@@ -505,7 +469,7 @@ async function tabSecrets(app, body) {
       const btn = form.querySelector("button");
       btn.disabled = true;
       try {
-        await apiJson("PUT", "/api/secrets", { json: { app: app.name, name: name.value.trim(), value: value.value } });
+        await apiJson("PUT", "/secrets", { json: { app: app.name, name: name.value.trim(), value: value.value } });
         msg.replaceChildren(h("div", { class: "okmsg" }, `Saved ${name.value.trim()}. ${app.name} restarted with the new value.`));
         name.value = ""; value.value = "";
         load();
@@ -529,7 +493,7 @@ function tabDatabase(app, body) {
   const run = async () => {
     out.replaceChildren(h("p", { class: "hint" }, "Running…"));
     try {
-      const r = await apiJson("POST", "/api/d1", { json: { app: app.name, database: select.value, sql: sql.value } });
+      const r = await apiJson("POST", "/d1", { json: { app: app.name, database: select.value, sql: sql.value } });
       out.replaceChildren(...r.results.map(resultTable));
     } catch (ex) { out.replaceChildren(errorBox(ex)); }
   };
@@ -562,7 +526,7 @@ function tabSchedules(app, body) {
     onclick: async (e) => {
       e.target.disabled = true;
       try {
-        await apiJson("POST", "/api/trigger", { json: { app: app.name, cron: c } });
+        await apiJson("POST", "/trigger", { json: { app: app.name, cron: c } });
         msg.replaceChildren(h("div", { class: "okmsg" }, `Ran the scheduled handler for ${c}.`));
       } catch (ex) { msg.replaceChildren(errorBox(ex)); }
       e.target.disabled = false;
@@ -611,16 +575,16 @@ function viewDeploy() {
     out.hidden = false;
     out.replaceChildren();
     line(`uploading ${f.name} (${Math.round(f.size / 1024)} KiB)`);
-    const ctl = new AbortController();
-    stopStream = () => ctl.abort();
+    let stopped = false;
+    stopStream = () => { stopped = true; };
     try {
-      const res = await api("POST", "/api/deploy", { body: f, query: { index_url: indexUrl.value.trim() }, signal: ctl.signal });
-      for await (const item of ndjson(res)) {
-        if (item.t === "progress") line(item.msg);
-        else if (item.t === "result" && item.ok) { line(`${item.result.name} version ${item.result.version} is live`, "done"); await refresh(); }
-        else if (item.t === "result") line(item.error, "fail");
-      }
-    } catch (ex) { if (ex.name !== "AbortError") line(ex.message, "fail"); }
+      const { url } = await apiJson("POST", "/upload-ticket", { json: { index_url: indexUrl.value.trim() } });
+      const { job } = await apiJson("POST", url, { body: f, raw: true });
+      line("uploaded; building");
+      const j = await followJob(job, (m) => line(m), () => stopped);
+      if (j && j.ok) { line(`${j.result.name} version ${j.result.version} is live`, "done"); await refresh(); }
+      else if (j) line(j.error || "deploy failed", "fail");
+    } catch (ex) { line(ex.message, "fail"); }
   }
   file.addEventListener("change", () => { if (file.files[0]) send(file.files[0]); file.value = ""; });
   drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
@@ -631,7 +595,7 @@ function viewDeploy() {
     header("Deploy", "Build, validate and activate a hoshi on this server with zero downtime."),
     h("div", { class: "panel" }, h("h2", {}, "From your terminal (recommended)"),
       h("p", { class: "hint" }, "Run this in the project folder. It packs the project (leaving out .git, virtual environments and .dev.vars), uploads it, and streams the build here and in your terminal."),
-      h("pre", { class: "snippet" }, `export HOSHIKO_TOKEN=hsk_…\nhoshiko deploy --remote ${origin}`)),
+      h("pre", { class: "snippet" }, `# create a token on the Tokens page first\nexport HOSHIKO_TOKEN=hsk_…\nhoshiko deploy --remote ${origin}`)),
     h("div", { class: "panel" }, h("h2", {}, "Upload an archive"), drop, file,
       h("label", {}, "Package index (optional)"), indexUrl,
       h("div", { style: null }, h("label", {}, "Build output"), out)),
@@ -654,26 +618,33 @@ function viewLogs(appName) {
     h("div", { class: "panel" }, h("div", { class: "row" }, filter, search), h("div", { class: "actions" }, state)),
     out,
   ]);
-  const ctl = new AbortController();
-  stopStream = () => ctl.abort();
+  let stopped = false;
+  stopStream = () => { stopped = true; };
   (async () => {
-    try {
-      const res = await api("GET", "/api/logs", { query: { app: appName }, signal: ctl.signal });
-      for await (const item of ndjson(res)) {
-        if (item.t === "ready") state.textContent = "Connected. New entries appear below.";
-        if (item.t !== "log" || paused) continue;
-        const e = item.entry;
-        const text = formatEntry(e);
-        const q = search.value.trim().toLowerCase();
-        if (q && !text.toLowerCase().includes(q)) continue;
-        const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
-        out.append(h("div", { class: `line lv-${e.level || "info"}` },
-          h("span", { class: "t" }, e.ts ? new Date(e.ts * 1000).toLocaleTimeString() : ""), text));
-        while (out.childElementCount > 2000) out.firstChild.remove();
-        if (atBottom) out.scrollTop = out.scrollHeight;
+    let after = 0;
+    while (!stopped) {
+      try {
+        const r = await apiJson("GET", "/logs", { query: { after, app: appName } });
+        after = r.last;
+        state.textContent = "Connected. New entries appear below.";
+        if (!paused) {
+          const q = search.value.trim().toLowerCase();
+          const atBottom = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+          for (const e of r.entries) {
+            const text = formatEntry(e);
+            if (q && !text.toLowerCase().includes(q)) continue;
+            out.append(h("div", { class: `line lv-${e.level || "info"}` },
+              h("span", { class: "t" }, e.ts ? new Date(e.ts * 1000).toLocaleTimeString() : ""), text));
+          }
+          while (out.childElementCount > 2000) out.firstChild.remove();
+          if (atBottom) out.scrollTop = out.scrollHeight;
+        }
+      } catch (ex) {
+        if (ex.status === 401 || ex.status === 419) return;
+        state.textContent = `Reconnecting: ${ex.message}`;
       }
-      state.textContent = "Disconnected.";
-    } catch (ex) { if (ex.name !== "AbortError") state.textContent = `Disconnected: ${ex.message}`; }
+      await new Promise((res) => setTimeout(res, 1500));
+    }
   })();
 }
 
@@ -699,12 +670,5 @@ async function route() {
   }
 }
 
-async function start() {
-  session = await apiJson("GET", "/api/session");
-  await refresh();
-  route();
-}
-
-window.addEventListener("hashchange", () => { if (session) route(); });
-if (token()) start().catch((ex) => { if (ex.status !== 401) renderLogin(ex.message); });
-else renderLogin();
+window.addEventListener("hashchange", route);
+route();
