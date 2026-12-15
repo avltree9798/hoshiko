@@ -94,6 +94,9 @@ Hoshiko owns every transaction. `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT` (use `ct
 
 ### Kitsune and Pyloquent
 
+[examples/bookshelf](examples/bookshelf) is a complete Kitsune application with Pyloquent models on the
+shared database, a Durable Object using Pyloquent, and a queue consumer and cron job using the same models.
+
 `hoshiko new NAME` runs `kitsune new NAME --hoshiko`: a Kitsune application with `interface = "asgi"`, a
 shared database bound as `DB` and Pyloquent's `hoshiko` driver as the default connection. Models then work
 unchanged; queries go through the database service and a Pyloquent transaction is sent as one atomic batch.

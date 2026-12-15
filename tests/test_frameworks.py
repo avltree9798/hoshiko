@@ -122,3 +122,21 @@ def test_kitsune_application_with_pyloquent(servers, tmp_path):
     storage = list((project / ".hoshiko" / "storage").iterdir())
     assert len(storage) == 1 and (storage[0] / "framework").is_dir()
     assert json.loads(s.request("GET", "/users/carol")[2])["count"] == 3
+
+
+def test_bookshelf_example(tmp_path):
+    """examples/bookshelf: Kitsune routes, Pyloquent models, a Durable Object, a queue and a cron job."""
+    pytest.importorskip("kitsune.console.installer")
+    pytest.importorskip("pyloquent.hoshiko")
+    import shutil
+    import subprocess
+    import sys
+
+    from conftest import EXAMPLES, hoshiko_env
+
+    project = tmp_path / "bookshelf"
+    shutil.copytree(EXAMPLES / "bookshelf", project)
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "hoshiko.pytest_plugin",
+                        "tests/test_hoshiko.py"], capture_output=True, text=True, env=hoshiko_env(), cwd=project,
+                       timeout=300)
+    assert r.returncode == 0, r.stdout + r.stderr
