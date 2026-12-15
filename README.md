@@ -286,7 +286,8 @@ def test_home(hoshiko_dev):
 `hoshiko deploy`, `status`, `health`, `backup`, `restore` and the other management commands talk to a
 running server through its data directory, so start `hoshiko serve` first (in another terminal, or as a
 service) and point both at the same `--data-dir`. `hoshiko dev` is different: it runs one project on its
-own and needs no server.
+own and needs no server. With `--remote URL` (see "Dashboard and remote deploys" below) the same
+commands reach a server on another machine.
 
 ```sh
 # terminal 1: the server
@@ -347,6 +348,62 @@ Give each application `routes = ["shop.example.com"]` in its manifest so request
 name; an application without routes receives every host no other app claims. Put a TLS-terminating
 proxy (Caddy, nginx, a load balancer) in front and forward all hosts to Hoshiko's port.
 
+### Dashboard and remote deploys
+
+`hoshiko serve --admin 127.0.0.1:8788` adds an admin server next to the application port: a web
+dashboard and an HTTP API that lets you deploy from another machine. It does everything the local
+management commands do, through the same build, validation and zero-downtime activation.
+
+```sh
+# on the server
+hoshiko serve --data-dir /srv/hoshiko --admin 127.0.0.1:8788
+hoshiko token create laptop --data-dir /srv/hoshiko    # prints hsk_... once; store it like a password
+
+# on your machine, in the project folder
+export HOSHIKO_REMOTE=https://deploy.example.com HOSHIKO_TOKEN=hsk_...
+hoshiko deploy                     # packs, uploads, builds, activates; progress streams back
+hoshiko status
+hoshiko tail --app shop
+hoshiko secret put API_KEY --app shop < api_key.txt
+hoshiko d1 execute catalogue --app shop --command "SELECT count(*) FROM books"
+hoshiko rollback --app shop        # back to the previous version (or --version N)
+```
+
+Open the admin URL in a browser and sign in with a token to get the dashboard:
+
+- **Overview**: server readiness and every hoshi with its version, pools and latest build.
+- **Versions**: each build with its status and error, and one-click activation of an earlier version
+  (rollback).
+- **Secrets**: list, set and delete; values are never shown back.
+- **Database**: an SQL console for each database binding.
+- **Schedules**: cron triggers with "Run now", and queue depths.
+- **Configuration**: routes, variables and bindings.
+- **Live logs**: the `hoshiko tail` stream, filterable by hoshi and text.
+- **Deploy**: drop a `.tar.gz` or `.zip` of a project (with `hoshi.toml` at its top level).
+
+`hoshiko deploy --remote` uploads the project as `deploy` would copy it, leaving out `.git`, virtual
+environments, `__pycache__`, other dot-folders and the local-only `.dev.vars` and `.env` files. The
+server builds with its own Python and package index (`--index-url` is passed through; `--find-links`,
+`--no-index` and `--python` are local-only). Backups and restores read and write files on the server, so
+they stay local commands.
+
+Security:
+
+- A token is full control of the server: it can deploy code that runs as the server's user. Create one
+  per person or CI job, and revoke it with `hoshiko token revoke NAME` (`hoshiko token list` shows when
+  each was last used). Only a SHA-256 digest of each token is stored.
+- The admin server refuses a non-loopback address without TLS. Either give it a certificate
+  (`--admin-tls-cert cert.pem --admin-tls-key key.pem`; clients trust a private CA with `--cacert` or
+  `HOSHIKO_CACERT`), or keep it on 127.0.0.1 behind an HTTPS reverse proxy, for example with Caddy:
+  `deploy.example.com { reverse_proxy 127.0.0.1:8788 }`.
+- Twenty failed sign-ins from one address within five minutes block that address for the rest of the
+  window. Deploys, rollbacks and secret changes are logged with the token's name.
+- The dashboard keeps the token in the browser tab's session storage and sends it as a header (no
+  cookies, so no cross-site request forgery), and its pages forbid framing and inline scripts.
+- Uploads are capped at 64 MiB (`--admin-max-upload MIB`). Archives may hold only regular files and
+  folders, and paths that escape the project are rejected.
+- Secrets are still stored unencrypted in the data directory: protect it and its backups.
+
 ### Running with Docker
 
 The repository's `Dockerfile` runs `hoshiko serve` with the data directory on a volume. Applications are
@@ -380,6 +437,10 @@ curl -X POST localhost:8787/counters/blue
 - Keep `--init` (`init: true` in Compose) and allow at least the drain deadline (30 s by default) for
   `docker stop`, so requests finish before the container exits.
 - Back up by stopping the container and copying the volume, or online with `hoshiko backup`.
+- The image also starts the admin server on port 8788 inside the container. Publish it only on the
+  host's loopback (`-p 127.0.0.1:8788:8788`, as `compose.yaml` does) and put an HTTPS proxy in front to
+  reach it from elsewhere; never publish it on a public interface, because inside the container it
+  speaks plain HTTP. Create a token with `docker exec hoshiko hoshiko token create NAME --data-dir /data`.
 
 ### Data directory
 
@@ -392,6 +453,7 @@ databases/<app>/<sha256>.sqlite3      shared databases
 storage/<app>/                        the application's persistent files (HOSHIKO_STORAGE_DIR)
 locks/<hh>/<sha256>.lock              per-object ownership locks (never unlinked)
 run/manage.sock
+uploads/                 projects received by the admin server while they build (removed afterwards)
 ```
 
 Object identity is `(application ID, namespace ID, object name)`; the storage key is the SHA-256 of the

@@ -81,12 +81,66 @@ def cmd_dev(args) -> int:
     )
 
 
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_admin(value: str) -> tuple[str, int]:
+    host, sep, port = value.rpartition(":")
+    if not sep:
+        host, port = "127.0.0.1", value
+    host = host.strip("[]") or "127.0.0.1"
+    if not port.isdigit() or int(port) > 65535:
+        raise ValueError(f"--admin takes [HOST:]PORT, not {value!r}")
+    return host, int(port)
+
+
+def _print_admin_ready(url: str) -> None:
+    print(f"hoshiko: admin dashboard on {url}", flush=True)
+
+
 def cmd_serve(args) -> int:
     from ._supervisor import ServeOptions, run_supervisor
 
+    admin_host, admin_port, admin_ssl = None, 0, None
+    if args.admin:
+        try:
+            admin_host, admin_port = _parse_admin(args.admin)
+        except ValueError as exc:
+            print(f"hoshiko serve: {exc}", file=sys.stderr)
+            return 2
+        if bool(args.admin_tls_cert) != bool(args.admin_tls_key):
+            print("hoshiko serve: give both --admin-tls-cert and --admin-tls-key", file=sys.stderr)
+            return 2
+        if args.admin_tls_cert:
+            import ssl
+
+            admin_ssl = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            admin_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
+            try:
+                admin_ssl.load_cert_chain(args.admin_tls_cert, args.admin_tls_key)
+            except (OSError, ssl.SSLError) as exc:
+                print(f"hoshiko serve: cannot load the admin TLS certificate: {exc}", file=sys.stderr)
+                return 2
+        elif not _is_loopback(admin_host) and not args.admin_allow_plain_http:
+            print(
+                f"hoshiko serve: the admin server would listen on {admin_host} without TLS, so access tokens "
+                "and secrets would cross the network unencrypted. Give --admin-tls-cert and --admin-tls-key, "
+                "put it behind an HTTPS reverse proxy on 127.0.0.1, or (inside a container whose port is "
+                "published only on loopback) pass --admin-allow-plain-http.",
+                file=sys.stderr,
+            )
+            return 2
     return run_supervisor(
         ServeOptions(data_dir=Path(args.data_dir), host=args.host, port=args.port, limits=_limits(args),
-                     python=args.python, on_ready=_print_ready)
+                     python=args.python, on_ready=_print_ready, admin_host=admin_host, admin_port=admin_port,
+                     admin_ssl=admin_ssl, admin_max_upload=args.admin_max_upload * 1024 * 1024,
+                     on_admin_ready=_print_admin_ready)
     )
 
 
@@ -142,9 +196,30 @@ def management_request(data_dir: Path, request: dict, on_progress=None) -> dict:
         sock.close()
 
 
+def _remote(args):
+    from ._remote import Remote
+
+    return Remote(args.remote, args.token or os.environ.get("HOSHIKO_TOKEN"),
+                  cacert=args.cacert or os.environ.get("HOSHIKO_CACERT"))
+
+
+def _request(args, request: dict, on_progress=None) -> dict:
+    """Send a request to the local management socket, or to the admin server given by --remote."""
+    from ._remote import RemoteError
+
+    if getattr(args, "remote", None):
+        try:
+            return _remote(args).request(request, on_progress)
+        except RemoteError as exc:
+            raise ManagementClientError(str(exc)) from None
+    if not args.data_dir:
+        raise ManagementClientError("give --data-dir (a server on this machine) or --remote URL")
+    return management_request(Path(args.data_dir), request, on_progress=on_progress)
+
+
 def _mgmt(args, request: dict) -> int:
     try:
-        result = management_request(Path(args.data_dir), request, on_progress=lambda m: print(f"  {m}", file=sys.stderr))
+        result = _request(args, request, on_progress=lambda m: print(f"  {m}", file=sys.stderr))
     except ManagementClientError as exc:
         print(f"hoshiko: {exc}", file=sys.stderr)
         return 1
@@ -153,6 +228,10 @@ def _mgmt(args, request: dict) -> int:
 
 
 def cmd_deploy(args) -> int:
+    if args.remote and (args.find_links or args.no_index or args.python):
+        print("hoshiko deploy: --find-links, --no-index and --python apply to local servers only; the remote "
+              "server builds with its own Python and package index", file=sys.stderr)
+        return 2
     return _mgmt(args, {
         "op": "deploy",
         "project": str(Path(args.project).resolve()),
@@ -188,8 +267,7 @@ def cmd_d1_execute(args) -> int:
         return 2
     sql = args.command if args.command is not None else Path(args.file).read_text()
     try:
-        result = management_request(Path(args.data_dir), {"op": "db_execute", "app": args.app,
-                                                          "database": args.database, "sql": sql})
+        result = _request(args, {"op": "db_execute", "app": args.app, "database": args.database, "sql": sql})
     except ManagementClientError as exc:
         print(f"hoshiko: {exc}", file=sys.stderr)
         return 1
@@ -225,13 +303,37 @@ def _print_table(columns: list[str], rows: list[dict]) -> None:
     print(f"{len(rows)} row(s)")
 
 
+def _keep_entry(args, entry: dict, search: str | None) -> bool:
+    if args.status and str(entry.get("status", "")) != args.status and not (
+            args.status == "error" and entry.get("level") in ("error", "critical")):
+        return False
+    return not (search and search not in json.dumps(entry).lower())
+
+
+def _tail_remote(args, search: str | None) -> int:
+    from ._remote import RemoteError
+
+    try:
+        for entry in _remote(args).tail(args.app):
+            if _keep_entry(args, entry, search):
+                print(json.dumps(entry) if args.json else _format_entry(entry), flush=True)
+    except RemoteError as exc:
+        print(f"hoshiko: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def cmd_tail(args) -> int:
+    search = args.search.lower() if args.search else None
+    if args.remote:
+        return _tail_remote(args, search)
     try:
         sock = _connect(Path(args.data_dir))
     except ManagementClientError as exc:
         print(f"hoshiko: {exc}", file=sys.stderr)
         return 1
-    search = args.search.lower() if args.search else None
     try:
         proto.send_frame(sock, {"t": "op", "op": "tail", "app": args.app})
         while True:
@@ -246,10 +348,7 @@ def cmd_tail(args) -> int:
                 print("hoshiko: tailing logs (Ctrl-C to stop)", file=sys.stderr, flush=True)
                 continue
             entry = header["entry"]
-            if args.status and str(entry.get("status", "")) != args.status and not (
-                    args.status == "error" and entry.get("level") in ("error", "critical")):
-                continue
-            if search and search not in json.dumps(entry).lower():
+            if not _keep_entry(args, entry, search):
                 continue
             print(json.dumps(entry) if args.json else _format_entry(entry), flush=True)
     except KeyboardInterrupt:
@@ -283,6 +382,26 @@ def cmd_secret(args) -> int:
         if value.endswith("\n"):
             value = value[:-1]
     return _mgmt(args, {"op": "secret_put", "app": args.app, "name": args.name, "value": value})
+
+
+def cmd_rollback(args) -> int:
+    return _mgmt(args, {"op": "rollback", "app": args.app, "version": args.version})
+
+
+def cmd_token(args) -> int:
+    if args.action == "list":
+        return _mgmt(args, {"op": "token_list"})
+    if args.action == "revoke":
+        return _mgmt(args, {"op": "token_revoke", "name": args.name})
+    try:
+        result = management_request(Path(args.data_dir), {"op": "token_create", "name": args.name})
+    except ManagementClientError as exc:
+        print(f"hoshiko: {exc}", file=sys.stderr)
+        return 1
+    print(result["token"])
+    print(f"hoshiko: created token {result['name']!r}. It is shown only once; store it like a password. "
+          "Anyone holding it can deploy code to this server.", file=sys.stderr)
+    return 0
 
 
 def _confirm(args, what: str) -> bool:
@@ -418,6 +537,14 @@ def cmd_new(args) -> int:
 # ---------------------------------------------------------------- parser
 
 
+def _remote_args(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("remote server")
+    g.add_argument("--remote", default=os.environ.get("HOSHIKO_REMOTE"), metavar="URL",
+                   help="admin URL of a remote server, e.g. https://host:8788 (env: HOSHIKO_REMOTE)")
+    g.add_argument("--token", help="access token for --remote (env: HOSHIKO_TOKEN, preferred)")
+    g.add_argument("--cacert", help="CA certificate that signs the remote server's (env: HOSHIKO_CACERT)")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hoshiko", description="Hoshiko: run hoshi (Python apps) with SQLite-backed kura on native CPython")
     p.add_argument("--version", action="version", version=f"hoshiko {__version__}")
@@ -444,12 +571,22 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8787)
     serve.add_argument("--python", default=sys.executable, help="CPython 3.13 used to build deployments")
+    adm = serve.add_argument_group("admin dashboard and remote deploys")
+    adm.add_argument("--admin", metavar="[HOST:]PORT",
+                     help="serve the admin API and dashboard here (for example 127.0.0.1:8788)")
+    adm.add_argument("--admin-tls-cert", help="PEM certificate chain for the admin server")
+    adm.add_argument("--admin-tls-key", help="PEM private key for the admin server")
+    adm.add_argument("--admin-max-upload", type=int, default=64, metavar="MIB",
+                     help="largest project upload in MiB (default: 64)")
+    adm.add_argument("--admin-allow-plain-http", action="store_true",
+                     help="allow a non-loopback admin address without TLS (only behind a private port mapping)")
     _limit_args(serve)
     serve.set_defaults(func=cmd_serve)
 
     deploy = sub.add_parser("deploy", help="build, validate and activate a deployment")
     deploy.add_argument("project", nargs="?", default=".")
-    deploy.add_argument("--data-dir", required=True)
+    deploy.add_argument("--data-dir", help="data directory of a server on this machine")
+    _remote_args(deploy)
     deploy.add_argument("--find-links", action="append", default=[], help="extra wheel location for pip")
     deploy.add_argument("--no-index", action="store_true", help="do not use the package index")
     deploy.add_argument("--index-url")
@@ -457,8 +594,26 @@ def build_parser() -> argparse.ArgumentParser:
     deploy.set_defaults(func=cmd_deploy)
 
     status = sub.add_parser("status", help="show the active deployment and pools")
-    status.add_argument("--data-dir", required=True)
+    status.add_argument("--data-dir", help="data directory of a server on this machine")
+    _remote_args(status)
     status.set_defaults(func=cmd_status)
+
+    rollback = sub.add_parser("rollback", help="re-activate an earlier version of an application")
+    rollback.add_argument("--version", type=int, help="version to activate (default: the one before the active one)")
+    rollback.add_argument("--app", help="application name, when several are active")
+    rollback.add_argument("--data-dir", help="data directory of a server on this machine")
+    _remote_args(rollback)
+    rollback.set_defaults(func=cmd_rollback)
+
+    token = sub.add_parser("token", help="manage access tokens for the admin dashboard and remote deploys")
+    token_sub = token.add_subparsers(dest="action", required=True)
+    for action, help_text in (("create", "create a token and print it once"), ("list", "list token names"),
+                              ("revoke", "revoke a token")):
+        a = token_sub.add_parser(action, help=help_text)
+        if action != "list":
+            a.add_argument("name")
+        a.add_argument("--data-dir", required=True)
+        a.set_defaults(func=cmd_token, remote=None)
 
     health = sub.add_parser("health", help="liveness or readiness check (exit status)")
     health.add_argument("check", choices=["live", "ready"])
@@ -472,6 +627,7 @@ def build_parser() -> argparse.ArgumentParser:
     trigger.add_argument("--cron", help="cron expression passed to the handler (default: the first one)")
     trigger.add_argument("--app", help="application name, when several are active")
     trigger.add_argument("--data-dir", **data_default)
+    _remote_args(trigger)
     trigger.set_defaults(func=cmd_trigger)
 
     d1 = sub.add_parser("d1", help="shared SQLite databases")
@@ -483,6 +639,7 @@ def build_parser() -> argparse.ArgumentParser:
     execute.add_argument("--json", action="store_true", help="print results as JSON")
     execute.add_argument("--app", help="application name, when several are active")
     execute.add_argument("--data-dir", **data_default)
+    _remote_args(execute)
     execute.set_defaults(func=cmd_d1_execute)
 
     tail = sub.add_parser("tail", help="stream live logs from the running server")
@@ -491,6 +648,7 @@ def build_parser() -> argparse.ArgumentParser:
     tail.add_argument("--json", action="store_true", help="print raw JSON log entries")
     tail.add_argument("--app", help="only entries for this application")
     tail.add_argument("--data-dir", **data_default)
+    _remote_args(tail)
     tail.set_defaults(func=cmd_tail)
 
     secret = sub.add_parser("secret", help="manage application secrets (bound on env like vars; values are never shown back)")
@@ -502,6 +660,7 @@ def build_parser() -> argparse.ArgumentParser:
             a.add_argument("name")
         a.add_argument("--app", help="application name, when several are active")
         a.add_argument("--data-dir", **data_default)
+        _remote_args(a)
         a.set_defaults(func=cmd_secret)
 
     for name, help_text in (("backup", "write a consistent backup"), ("restore", "restore a backup")):

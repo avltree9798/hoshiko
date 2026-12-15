@@ -288,6 +288,15 @@ class ControlDB:
                     PRIMARY KEY (app_id, key)
                 )"""
             )
+            self.conn.execute(
+                """CREATE TABLE IF NOT EXISTS admin_tokens (
+                    token_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL UNIQUE,
+                    digest TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    last_used_at REAL
+                )"""
+            )
             row = self.conn.execute("SELECT value FROM meta WHERE key='layout_version'").fetchone()
             if row is None:
                 self.conn.execute(
@@ -404,6 +413,33 @@ class ControlDB:
     def secrets(self, app_id: str) -> dict[str, str]:
         rows = self.conn.execute("SELECT name, value FROM secrets WHERE app_id=? ORDER BY name", (app_id,))
         return {r[0]: r[1] for r in rows}
+
+    # ------------------------------------------------------------ admin tokens
+
+    def create_token(self, name: str, token_id: str, digest: str) -> None:
+        with self._tx():
+            if self.conn.execute("SELECT 1 FROM admin_tokens WHERE name=?", (name,)).fetchone():
+                raise ValueError(f"a token named {name!r} already exists; revoke it first")
+            self.conn.execute(
+                "INSERT INTO admin_tokens (token_id, name, digest, created_at) VALUES (?, ?, ?, ?)",
+                (token_id, name, digest, time.time()),
+            )
+
+    def token(self, token_id: str) -> tuple[str, str] | None:
+        """Return ``(name, digest)`` for a token ID."""
+        row = self.conn.execute("SELECT name, digest FROM admin_tokens WHERE token_id=?", (token_id,)).fetchone()
+        return None if row is None else (row[0], row[1])
+
+    def touch_token(self, token_id: str) -> None:
+        self.conn.execute("UPDATE admin_tokens SET last_used_at=? WHERE token_id=?", (time.time(), token_id))
+
+    def tokens(self) -> list[dict]:
+        rows = self.conn.execute("SELECT name, created_at, last_used_at FROM admin_tokens ORDER BY created_at")
+        return [{"name": r[0], "created_at": r[1], "last_used_at": r[2]} for r in rows]
+
+    def revoke_token(self, name: str) -> bool:
+        with self._tx():
+            return self.conn.execute("DELETE FROM admin_tokens WHERE name=?", (name,)).rowcount > 0
 
     # ------------------------------------------------------------ alarms index
 

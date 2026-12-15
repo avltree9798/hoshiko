@@ -483,6 +483,15 @@ class Deployment:
             "crons": list(self.manifest.crons),
             "queues": sorted(self.manifest.queue_consumers),
             "secrets": sorted(self.secrets),
+            "vars": sorted(self.manifest.vars),
+            "bindings": {
+                "databases": {b: s.database_id for b, s in self.manifest.databases.items()},
+                "kura": {b: s.namespace_id for b, s in self.manifest.durable_objects.items()},
+                "stores": dict(self.manifest.kv_namespaces),
+                "buckets": dict(self.manifest.r2_buckets),
+                "queues": dict(self.manifest.queue_producers),
+                "links": dict(self.manifest.services),
+            },
         }
 
 
@@ -588,6 +597,11 @@ class ServeOptions:
     reload: bool = True
     python: str = sys.executable
     on_ready: Callable[[str], None] | None = None
+    admin_host: str | None = None  # None: no admin server
+    admin_port: int = 8788
+    admin_ssl: object | None = None  # ssl.SSLContext
+    admin_max_upload: int = 64 * 1024 * 1024
+    on_admin_ready: Callable[[str], None] | None = None
 
 
 class Supervisor:
@@ -605,6 +619,7 @@ class Supervisor:
         self.queue_wakeup = asyncio.Event()
         self.server: asyncio.AbstractServer | None = None
         self.mgmt: asyncio.AbstractServer | None = None
+        self.admin = None
         self.dir_lock: FileLock | None = None
         self.control: ControlDB | None = None
         self.resources: ResourceStore | None = None
@@ -654,6 +669,7 @@ class Supervisor:
             else:
                 await self.recover()
             await self._start_http()
+            await self._start_admin()
             loops = [asyncio.create_task(self._forever(f)) for f in (self._maintenance, self._cron_loop,
                                                                       self._queue_loop, self._alarm_loop)]
             if self.dev and self.opts.reload:
@@ -674,6 +690,18 @@ class Supervisor:
         event(log, "listening", url=self.url, ready=self.is_ready(), apps=sorted(self.apps))
         if self.opts.on_ready:
             self.opts.on_ready(self.url)
+
+    async def _start_admin(self) -> None:
+        if self.opts.admin_host is None:
+            return
+        from ._admin import AdminServer, _remove_tree
+
+        await asyncio.to_thread(_remove_tree, self.data.root / "uploads")  # left by an interrupted upload
+        self.admin = AdminServer(self, self.opts.admin_host, self.opts.admin_port, ssl_context=self.opts.admin_ssl,
+                                 max_upload=self.opts.admin_max_upload)
+        url = await self.admin.start()
+        if self.opts.on_admin_ready:
+            self.opts.on_admin_ready(url)
 
     async def _forever(self, loop_fn) -> None:
         """Run a background loop, restarting it (after logging) if it fails."""
@@ -706,6 +734,8 @@ class Supervisor:
         event(log, "supervisor stopping")
         if self.server is not None:
             self.server.close()
+        if self.admin is not None:
+            await self.admin.stop()
         self.paused.update(self.apps)
         deps = list(self.apps.values())
         if deps:
@@ -1302,8 +1332,7 @@ class Supervisor:
             try:
                 result = await self._mgmt_op(req, progress)
                 proto.write_frame(writer, {"t": "reply", "ok": True, "result": result})
-            except (ManagementError, ActivationError, BuildError, ManifestError, MigrationError,
-                    ChildStartError, StorageError, ValueError, OSError, sqlite3.Error) as exc:
+            except MANAGEMENT_ERRORS as exc:
                 proto.write_frame(writer, {"t": "reply", "ok": False, "error": str(exc)})
             except Exception as exc:  # noqa: BLE001
                 log.exception("management operation failed")
@@ -1376,7 +1405,55 @@ class Supervisor:
             return await self._db_execute(req)
         if op in ("secret_put", "secret_delete", "secret_list"):
             return await self._secret_op(op, req)
+        if op == "rollback":
+            return await self.rollback(req.get("app"), req.get("version"), progress)
+        if op == "token_create":
+            from ._admin import new_token
+
+            name = req.get("name") or ""
+            if not TOKEN_NAME.match(name):
+                raise ManagementError("token names are 1-64 letters, digits, '.', '_' or '-'")
+            token, token_id, digest = new_token()
+            self.control.create_token(name, token_id, digest)
+            event(log, "admin token created", name=name)
+            return {"name": name, "token": token}
+        if op == "token_list":
+            return {"tokens": self.control.tokens()}
+        if op == "token_revoke":
+            if not self.control.revoke_token(req.get("name") or ""):
+                raise ManagementError(f"there is no token named {req.get('name')!r}")
+            event(log, "admin token revoked", name=req.get("name"))
+            return {"revoked": req.get("name")}
         raise ManagementError(f"unknown operation {op!r}")
+
+    async def rollback(self, app: str | None, version, progress) -> dict:
+        """Re-activate an earlier built version of an application."""
+        if self.dev:
+            raise ManagementError("`hoshiko dev` has no versions to roll back to")
+        async with self.deploy_lock:
+            current = self._require_active(app)
+            history = {d["version"]: d for d in self.control.deployments(current.app_id)}
+            if version is None:
+                earlier = [v for v, d in history.items()
+                           if v < current.version and d["kind"] == "build" and d["status"] == "ready"]
+                if not earlier:
+                    raise ManagementError(f"{current.manifest.name} has no earlier version to roll back to")
+                version = max(earlier)
+            if isinstance(version, bool) or not isinstance(version, int):
+                raise ManagementError("version must be a number")
+            info = history.get(version)
+            if info is None:
+                raise ManagementError(f"{current.manifest.name} has no version {version}")
+            if version == current.version:
+                raise ManagementError(f"version {version} is already active")
+            if info["kind"] != "build" or info["status"] != "ready":
+                raise ManagementError(f"version {version} is {info['status']} and cannot be activated")
+            if not (self.data.deployment_dir(current.app_id, version) / "deployment.json").exists():
+                raise ManagementError(f"the files of version {version} are gone")
+            progress(f"rolling {current.manifest.name} back from version {current.version} to {version}")
+            cand = self._load_deployment({"app_id": current.app_id, "version": version, "kind": "build"})
+            await self.activate(cand, progress)
+            return {"app": current.manifest.name, "version": version, "previous": current.version}
 
     def _require_active(self, app: str | None) -> Deployment:
         if app:
@@ -1510,6 +1587,10 @@ class Supervisor:
 
 # --------------------------------------------------------------------------
 # Helpers
+
+TOKEN_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MANAGEMENT_ERRORS = (ManagementError, ActivationError, BuildError, ManifestError, MigrationError,
+                     ChildStartError, StorageError, ValueError, OSError, sqlite3.Error)
 
 
 def _peer_is_operator(writer: asyncio.StreamWriter) -> bool:

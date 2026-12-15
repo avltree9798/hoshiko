@@ -1,0 +1,551 @@
+"""The admin server: an authenticated HTTP API and web dashboard for one supervisor.
+
+``hoshiko serve --admin HOST:PORT`` starts it next to the application
+listener. Everything it does goes through the same operations as the local
+management socket, so a remote ``hoshiko deploy --remote`` and the dashboard
+build, validate and activate deployments exactly like a local deploy.
+
+Security model:
+
+* Every ``/api`` request needs an access token (``Authorization: Bearer``).
+  Tokens are created on the server with ``hoshiko token create`` over the
+  operator-only management socket. Only a SHA-256 digest is stored.
+* A token is full control of the server: it can deploy code that runs as the
+  server's user. Treat it like an SSH key.
+* The server refuses to listen on a non-loopback address without TLS, so
+  tokens and secret values never cross a network in clear text.
+* The dashboard keeps its token in the tab's ``sessionStorage`` and sends it
+  as a header, never as a cookie, so other sites cannot make requests with it
+  (no CSRF). Responses forbid framing and inline scripts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import hmac
+import io
+import json
+import logging
+import os
+import secrets
+import shutil
+import stat
+import tarfile
+import time
+import uuid
+import zipfile
+from email.utils import formatdate
+from http import HTTPStatus
+from importlib import resources
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
+from urllib.parse import parse_qs, urlsplit
+
+from ._log import event
+from ._log import subscribe as log_subscribe
+from ._log import unsubscribe as log_unsubscribe
+from ._manifest import LEGACY_MANIFEST_NAME, MANIFEST_NAME
+
+if TYPE_CHECKING:
+    from ._supervisor import Supervisor
+
+log = logging.getLogger("hoshiko.admin")
+
+TOKEN_PREFIX = "hsk_"
+DEFAULT_MAX_UPLOAD = 64 * 1024 * 1024
+MAX_JSON_BODY = 1024 * 1024
+MAX_HEADER_BYTES = 32 * 1024
+MAX_UNPACKED_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_FILES = 20_000
+FAILURE_WINDOW = 300.0
+MAX_FAILURES = 20
+
+_STATIC = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+}
+
+_SECURITY_HEADERS = [
+    ("content-security-policy",
+     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
+     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "DENY"),
+    ("referrer-policy", "no-referrer"),
+    ("cache-control", "no-store"),
+]
+
+
+class AdminError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+# ---------------------------------------------------------------- tokens
+
+
+def new_token() -> tuple[str, str, str]:
+    """Return ``(token, token_id, digest)`` for a fresh access token."""
+    token_id = secrets.token_hex(6)
+    secret = secrets.token_urlsafe(32)
+    return f"{TOKEN_PREFIX}{token_id}_{secret}", token_id, _digest(secret)
+
+
+def _digest(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def check_token(control, token: str) -> str | None:
+    """Return the token's name when it is valid."""
+    if not token.startswith(TOKEN_PREFIX):
+        return None
+    token_id, sep, secret = token[len(TOKEN_PREFIX):].partition("_")
+    if not sep or not token_id or not secret:
+        return None
+    row = control.token(token_id)
+    if row is None:
+        hmac.compare_digest(_digest(secret), _digest(""))  # same work either way
+        return None
+    name, digest = row
+    if not hmac.compare_digest(_digest(secret), digest):
+        return None
+    control.touch_token(token_id)
+    return name
+
+
+# ---------------------------------------------------------------- archives
+
+
+def extract_project(data: bytes, dest: Path) -> Path:
+    """Safely unpack an uploaded project (.tar.gz or .zip); return the project root."""
+    dest.mkdir(mode=0o700, parents=True)
+    if data[:2] == b"\x1f\x8b":
+        _extract_tar(data, dest)
+    elif data[:4] == b"PK\x03\x04":
+        _extract_zip(data, dest)
+    else:
+        raise AdminError(415, "upload a project as a .tar.gz or .zip archive")
+    for root in (dest, *[p for p in dest.iterdir() if p.is_dir()]):
+        if (root / MANIFEST_NAME).is_file() or (root / LEGACY_MANIFEST_NAME).is_file():
+            return root
+    raise AdminError(400, f"the archive has no {MANIFEST_NAME} at its top level")
+
+
+def _safe_name(name: str) -> PurePosixPath:
+    path = PurePosixPath(name.replace("\\", "/"))
+    if path.is_absolute() or ".." in path.parts or not path.parts:
+        raise AdminError(400, f"unsafe path in archive: {name!r}")
+    return path
+
+
+def _extract_tar(data: bytes, dest: Path) -> None:
+    try:
+        tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise AdminError(400, f"unreadable archive: {exc}") from None
+    with tf:
+        members = []
+        total = 0
+        try:
+            for m in tf:
+                _safe_name(m.name)
+                if not (m.isfile() or m.isdir()):
+                    raise AdminError(400, f"archives may hold only files and folders: {m.name!r}")
+                total += m.size
+                members.append(m)
+                if total > MAX_UNPACKED_BYTES or len(members) > MAX_ARCHIVE_FILES:
+                    raise AdminError(413, "the archive unpacks to too much data")
+            tf.extractall(dest, members=members, filter="data")
+        except (tarfile.TarError, OSError, EOFError) as exc:
+            raise AdminError(400, f"unreadable archive: {exc}") from None
+
+
+def _extract_zip(data: bytes, dest: Path) -> None:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile as exc:
+        raise AdminError(400, f"unreadable archive: {exc}") from None
+    with zf:
+        infos = zf.infolist()
+        if len(infos) > MAX_ARCHIVE_FILES or sum(i.file_size for i in infos) > MAX_UNPACKED_BYTES:
+            raise AdminError(413, "the archive unpacks to too much data")
+        for info in infos:
+            rel = _safe_name(info.filename)
+            mode = info.external_attr >> 16
+            if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR):  # 0: no Unix type recorded
+                raise AdminError(400, f"archives may hold only files and folders: {info.filename!r}")
+            target = dest.joinpath(*rel.parts)
+            if info.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with zf.open(info) as src, open(target, "wb") as out:
+                    shutil.copyfileobj(src, out)
+            except (zipfile.BadZipFile, OSError) as exc:
+                raise AdminError(400, f"unreadable archive: {exc}") from None
+
+
+# ---------------------------------------------------------------- HTTP
+
+
+class _Request:
+    def __init__(self, method: str, target: str, headers: dict[str, str], peer: str):
+        self.method = method
+        parts = urlsplit(target)
+        self.path = parts.path
+        self.query = {k: v[-1] for k, v in parse_qs(parts.query).items()}
+        self.headers = headers
+        self.peer = peer
+        self.body = b""
+        self.token_name: str | None = None
+
+    def json(self) -> dict:
+        if not self.body:
+            return {}
+        try:
+            value = json.loads(self.body)
+        except ValueError:
+            raise AdminError(400, "the request body is not JSON") from None
+        if not isinstance(value, dict):
+            raise AdminError(400, "the request body must be a JSON object")
+        return value
+
+
+def _head(status: int, headers: list[tuple[str, str]]) -> bytes:
+    try:
+        reason = HTTPStatus(status).phrase
+    except ValueError:
+        reason = "Unknown"
+    lines = [f"HTTP/1.1 {status} {reason}", *[f"{k}: {v}" for k, v in headers + _SECURITY_HEADERS],
+             f"date: {formatdate(usegmt=True)}"]
+    return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1", errors="replace")
+
+
+def _response(status: int, body: bytes, content_type: str, *, keep_alive: bool = True) -> bytes:
+    headers = [("content-type", content_type), ("content-length", str(len(body)))]
+    if not keep_alive:
+        headers.append(("connection", "close"))
+    return _head(status, headers) + body
+
+
+def _json_response(status: int, value, *, keep_alive: bool = True) -> bytes:
+    return _response(status, json.dumps(value).encode(), "application/json", keep_alive=keep_alive)
+
+
+class _Stream:
+    """A chunked newline-delimited JSON response."""
+
+    def __init__(self, writer: asyncio.StreamWriter):
+        self.writer = writer
+        writer.write(_head(200, [("content-type", "application/x-ndjson"), ("transfer-encoding", "chunked"),
+                                 ("connection", "close")]))
+
+    async def send(self, value: dict) -> None:
+        data = json.dumps(value).encode() + b"\n"
+        self.writer.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+        await self.writer.drain()
+
+    async def close(self) -> None:
+        self.writer.write(b"0\r\n\r\n")
+        await self.writer.drain()
+
+
+class AdminServer:
+    def __init__(self, sup: "Supervisor", host: str, port: int, *, ssl_context=None,
+                 max_upload: int = DEFAULT_MAX_UPLOAD):
+        self.sup = sup
+        self.host = host
+        self.port = port
+        self.ssl = ssl_context
+        self.max_upload = max_upload
+        self.server: asyncio.AbstractServer | None = None
+        self.url = ""
+        self._failures: dict[str, list[float]] = {}
+
+    async def start(self) -> str:
+        self.server = await asyncio.start_server(self._handle, self.host, self.port, ssl=self.ssl,
+                                                 limit=MAX_HEADER_BYTES)
+        host, port = self.server.sockets[0].getsockname()[:2]
+        scheme = "https" if self.ssl else "http"
+        self.url = f"{scheme}://{host}:{port}" if ":" not in host else f"{scheme}://[{host}]:{port}"
+        event(log, "admin dashboard listening", url=self.url, tls=bool(self.ssl))
+        return self.url
+
+    async def stop(self) -> None:
+        if self.server is not None:
+            self.server.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.server.wait_closed(), 2)
+
+    # ------------------------------------------------------------ connection
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        peer = writer.get_extra_info("peername")
+        peer_ip = peer[0] if peer else "?"
+        try:
+            while True:
+                try:
+                    req = await self._read_head(reader, peer_ip)
+                except AdminError as exc:
+                    writer.write(_json_response(exc.status, {"error": exc.message}, keep_alive=False))
+                    await writer.drain()
+                    return
+                if req is None:
+                    return
+                keep_alive = req.headers.get("connection", "").lower() != "close"
+                try:
+                    keep_alive = await self._serve(req, reader, writer, keep_alive)
+                except AdminError as exc:
+                    writer.write(_json_response(exc.status, {"error": exc.message}, keep_alive=False))
+                    await writer.drain()
+                    if req.token_name and req.method != "GET":
+                        event(log, "admin request failed", logging.WARNING, token=req.token_name,
+                              method=req.method, path=req.path, status=exc.status, error=exc.message)
+                    return
+                if not keep_alive:
+                    return
+        except (ConnectionError, asyncio.IncompleteReadError, OSError):
+            pass
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
+
+    async def _read_head(self, reader: asyncio.StreamReader, peer: str) -> _Request | None:
+        try:
+            line = await reader.readuntil(b"\r\n")
+        except asyncio.IncompleteReadError as exc:
+            if not exc.partial.strip():
+                return None
+            raise AdminError(400, "incomplete request") from None
+        except asyncio.LimitOverrunError:
+            raise AdminError(431, "request line too long") from None
+        try:
+            method, target, version = line.decode("latin-1").rstrip("\r\n").split(" ")
+        except ValueError:
+            raise AdminError(400, "malformed request line") from None
+        if version not in ("HTTP/1.1", "HTTP/1.0") or not target.startswith("/"):
+            raise AdminError(400, "malformed request")
+        headers: dict[str, str] = {}
+        budget = MAX_HEADER_BYTES
+        while True:
+            try:
+                raw = await reader.readuntil(b"\r\n")
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+                raise AdminError(400, "malformed headers") from None
+            budget -= len(raw)
+            if budget < 0 or len(headers) > 100:
+                raise AdminError(431, "request headers too large")
+            if raw == b"\r\n":
+                break
+            name, sep, value = raw.decode("latin-1").partition(":")
+            if not sep or not name or name != name.strip():
+                raise AdminError(400, "malformed header")
+            key = name.lower()
+            if key in headers and key in ("content-length", "authorization", "transfer-encoding"):
+                raise AdminError(400, f"duplicate {key} header")
+            headers[key] = value.strip()
+        return _Request(method, target, headers, peer)
+
+    async def _read_body(self, req: _Request, reader, writer, limit: int) -> None:
+        if "transfer-encoding" in req.headers:
+            raise AdminError(411, "send a Content-Length (chunked uploads are not supported)")
+        raw = req.headers.get("content-length", "0")
+        if not raw.isdigit():
+            raise AdminError(400, "invalid Content-Length")
+        length = int(raw)
+        if length > limit:
+            raise AdminError(413, f"the request body is larger than {limit} bytes")
+        if req.headers.get("expect", "").lower() == "100-continue":
+            writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+            await writer.drain()
+        req.body = await reader.readexactly(length) if length else b""
+
+    # ------------------------------------------------------------ auth
+
+    def _authenticate(self, req: _Request) -> None:
+        now = time.monotonic()
+        recent = [t for t in self._failures.get(req.peer, []) if now - t < FAILURE_WINDOW]
+        if len(recent) >= MAX_FAILURES:
+            raise AdminError(429, "too many failed sign-ins; try again in a few minutes")
+        auth = req.headers.get("authorization", "")
+        scheme, _, token = auth.partition(" ")
+        name = check_token(self.sup.control, token.strip()) if scheme.lower() == "bearer" else None
+        if name is None:
+            recent.append(now)
+            self._failures[req.peer] = recent
+            if len(self._failures) > 10_000:
+                self._failures.clear()
+            event(log, "admin sign-in rejected", logging.WARNING, peer=req.peer, path=req.path)
+            raise AdminError(401, "a valid access token is required (create one with `hoshiko token create`)")
+        self._failures.pop(req.peer, None)
+        req.token_name = name
+
+    # ------------------------------------------------------------ routing
+
+    async def _serve(self, req: _Request, reader, writer, keep_alive: bool) -> bool:
+        if req.method == "GET" and req.path in _STATIC:
+            filename, ctype = _STATIC[req.path]
+            body = resources.files("hoshiko").joinpath("dashboard", filename).read_bytes()
+            writer.write(_response(200, body, ctype, keep_alive=keep_alive))
+            await writer.drain()
+            return keep_alive
+        if not req.path.startswith("/api/"):
+            raise AdminError(404, "not found")
+        self._authenticate(req)
+        route = (req.method, req.path)
+        if route == ("POST", "/api/deploy"):
+            await self._read_body(req, reader, writer, self.max_upload)
+            await self._deploy(req, writer)
+            return False
+        if route == ("GET", "/api/logs"):
+            await self._logs(req, reader, writer)
+            return False
+        await self._read_body(req, reader, writer, MAX_JSON_BODY)
+        result = await self._api(req)
+        writer.write(_json_response(200, result, keep_alive=keep_alive))
+        await writer.drain()
+        if req.method != "GET":
+            event(log, "admin request", token=req.token_name, method=req.method, path=req.path,
+                  app=req.query.get("app") or req.json().get("app"))
+        return keep_alive
+
+    async def _op(self, request: dict, progress=lambda msg: None) -> dict:
+        from ._supervisor import MANAGEMENT_ERRORS
+
+        try:
+            return await self.sup._mgmt_op(request, progress)
+        except MANAGEMENT_ERRORS as exc:
+            raise AdminError(400, str(exc)) from None
+
+    async def _api(self, req: _Request) -> dict:
+        q = req.query
+        match (req.method, req.path):
+            case ("GET", "/api/session"):
+                return {"token": req.token_name, "url": self.sup.url, "version": _version()}
+            case ("GET", "/api/status"):
+                return await self._op({"op": "status"})
+            case ("POST", "/api/rollback"):
+                body = req.json()
+                return await self._op({"op": "rollback", "app": body.get("app"), "version": body.get("version")})
+            case ("GET", "/api/secrets"):
+                return await self._op({"op": "secret_list", "app": q.get("app")})
+            case ("PUT", "/api/secrets"):
+                body = req.json()
+                return await self._op({"op": "secret_put", "app": body.get("app"), "name": body.get("name"),
+                                       "value": body.get("value")})
+            case ("DELETE", "/api/secrets"):
+                return await self._op({"op": "secret_delete", "app": q.get("app"), "name": q.get("name")})
+            case ("POST", "/api/d1"):
+                body = req.json()
+                if not isinstance(body.get("sql"), str) or not isinstance(body.get("database"), str):
+                    raise AdminError(400, "give database and sql")
+                return await self._op({"op": "db_execute", "app": body.get("app"), "database": body["database"],
+                                       "sql": body["sql"]})
+            case ("POST", "/api/trigger"):
+                body = req.json()
+                return await self._op({"op": "trigger_scheduled", "app": body.get("app"), "cron": body.get("cron")})
+        raise AdminError(404 if req.method in ("GET", "POST", "PUT", "DELETE") else 405, "not found")
+
+    # ------------------------------------------------------------ streams
+
+    async def _deploy(self, req: _Request, writer: asyncio.StreamWriter) -> None:
+        if self.sup.dev:
+            raise AdminError(400, "`hoshiko dev` serves the local project; use `hoshiko serve` for deployments")
+        uploads = self.sup.data.root / "uploads"
+        work = uploads / uuid.uuid4().hex
+        try:
+            project = await asyncio.to_thread(extract_project, req.body, work)
+            req.body = b""
+            opts = {"index_url": req.query.get("index_url") or None}
+            queue: asyncio.Queue = asyncio.Queue()
+            stream = _Stream(writer)
+            event(log, "admin deploy started", token=req.token_name, peer=req.peer)
+            task = asyncio.create_task(self.sup.deploy(project, opts, queue.put_nowait))
+            client_gone = False
+            while True:
+                getter = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait({getter, task}, return_when=asyncio.FIRST_COMPLETED)
+                if getter in done:
+                    msg = getter.result()
+                    if not client_gone:
+                        try:
+                            await stream.send({"t": "progress", "msg": msg})
+                        except (ConnectionError, OSError):
+                            client_gone = True  # the deploy carries on without its watcher
+                    continue
+                getter.cancel()
+                break
+            while not queue.empty() and not client_gone:
+                with contextlib.suppress(ConnectionError, OSError):
+                    await stream.send({"t": "progress", "msg": queue.get_nowait()})
+            await asyncio.to_thread(_remove_tree, work)  # the deployment has its own copy now
+            from ._supervisor import MANAGEMENT_ERRORS
+
+            try:
+                result = task.result()
+                final = {"t": "result", "ok": True, "result": result}
+                event(log, "admin deploy finished", token=req.token_name, app=result["name"],
+                      version=result["version"])
+            except MANAGEMENT_ERRORS as exc:
+                final = {"t": "result", "ok": False, "error": str(exc)}
+                event(log, "admin deploy failed", logging.WARNING, token=req.token_name, error=str(exc))
+            except Exception as exc:  # noqa: BLE001
+                log.exception("admin deploy failed")
+                final = {"t": "result", "ok": False, "error": f"internal error: {exc!r}"}
+            if not client_gone:
+                with contextlib.suppress(ConnectionError, OSError):
+                    await stream.send(final)
+                    await stream.close()
+        finally:
+            await asyncio.to_thread(_remove_tree, work)
+
+    async def _logs(self, req: _Request, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        app = req.query.get("app") or None
+        if app is not None and app not in self.sup.apps:
+            raise AdminError(404, f"application {app!r} is not active")
+        queue = log_subscribe()
+        closed = asyncio.create_task(reader.read())
+        try:
+            stream = _Stream(writer)
+            await stream.send({"t": "ready"})
+            while True:
+                getter = asyncio.create_task(queue.get())
+                done, _ = await asyncio.wait({getter, closed}, timeout=15, return_when=asyncio.FIRST_COMPLETED)
+                if closed in done:
+                    getter.cancel()
+                    return
+                if getter not in done:
+                    getter.cancel()
+                    await stream.send({"t": "ping"})
+                    continue
+                entry = getter.result()
+                if app is not None and entry.get("app", app) != app:
+                    continue
+                await stream.send({"t": "log", "entry": entry})
+        finally:
+            closed.cancel()
+            log_unsubscribe(queue)
+
+
+def _remove_tree(path: Path) -> None:
+    if not path.exists():
+        return
+
+    def onexc(func, p, exc):
+        os.chmod(p, 0o700)
+        func(p)
+
+    shutil.rmtree(path, onexc=onexc)
+
+
+def _version() -> str:
+    from . import __version__
+
+    return __version__
