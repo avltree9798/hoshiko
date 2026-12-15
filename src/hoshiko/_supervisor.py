@@ -154,6 +154,10 @@ class Deployment:
             "HOSHIKO_VERSION": str(self.version),
             "HOSHIKO_DEPLOYMENT_KIND": self.kind,
         }
+        if self.manifest.name == CONSOLE_APP:
+            # The dashboard's own settings go into its process environment too, so they hold even if the
+            # framework cannot see the hoshi's env, and override anything inherited from the server's shell.
+            env.update({k: v for k, v in self.secrets.items() if k in (SOCKET_VAR, "APP_KEY", "SESSION_SECURE_COOKIE")})
         if self.kind == "dev" and os.environ.get("PYTHONPATH"):
             # `hoshiko dev` runs with the developer's interpreter, so source checkouts on
             # PYTHONPATH stay importable (after the runtime, which spawn() puts first).

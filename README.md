@@ -431,6 +431,12 @@ any of your routes. Its accounts, invites and sign-in sessions live in its own D
   and CI; a token is shown once. `hoshiko token create/list/revoke` on the server still works, for a
   first token or for machines.
 
+Nothing needs configuring by hand: the server generates the dashboard's encryption key (`APP_KEY`)
+and passes it, with the address of the management socket, straight into the dashboard's processes,
+overriding any `APP_KEY` in the shell that started `hoshiko serve`. Do not run `shokunin key:generate`
+in `src/hoshiko/console`; if you did, delete the `.env` it wrote there. If a dashboard page fails, its
+error and traceback are printed in the `hoshiko serve` output (and `hoshiko tail --app hoshiko-console`).
+
 Once signed in:
 
 - **Overview**: server readiness and every hoshi with its version, pools and latest build.
