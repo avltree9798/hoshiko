@@ -66,6 +66,53 @@ curl -X POST http://127.0.0.1:8787/counters/blue   # {"value":2}
 Stop and start `hoshiko dev` again and the next call returns `{"value":3}`. State lives in
 `examples/counter/.hoshiko`.
 
+## Run the whole stack
+
+The full setup is a server (`hoshiko serve`) that hosts your hoshi on port 8787, plus its dashboard and
+remote-deploy API on port 8788.
+
+### Locally
+
+From a clone with the virtual environment active (see [Installation](#installation)):
+
+```sh
+# terminal 1: the server, with the dashboard on loopback
+hoshiko serve --data-dir ./data --admin 127.0.0.1:8788
+
+# terminal 2: an access token for the dashboard, then a first hoshi
+hoshiko token create me --data-dir ./data          # prints hsk_... once
+hoshiko deploy examples/counter --data-dir ./data
+curl -X POST http://127.0.0.1:8787/counters/blue   # {"value":1}
+```
+
+Open <http://127.0.0.1:8788>, sign in with the token, and you get the overview, versions and rollback,
+the code editor, secrets, the SQL console and live logs. Deploy more hoshi from the dashboard's Deploy
+page, from its Code tab, or from any terminal:
+
+```sh
+export HOSHIKO_REMOTE=http://127.0.0.1:8788 HOSHIKO_TOKEN=hsk_...
+cd my-app && hoshiko deploy
+```
+
+Stop the server with Ctrl-C. Everything (versions, databases, kura, secrets) is kept in `./data`, and the
+next `hoshiko serve --data-dir ./data` brings the same hoshi back.
+
+### With Docker
+
+```sh
+docker compose up -d --build                                          # apps :8787, dashboard 127.0.0.1:8788
+docker compose exec hoshiko hoshiko token create me --data-dir /data  # prints hsk_... once
+docker compose exec hoshiko hoshiko deploy /apps/counter --data-dir /data
+curl -X POST http://127.0.0.1:8787/counters/blue
+```
+
+Then open <http://127.0.0.1:8788> and sign in. `compose.yaml` mounts `examples/` as `/apps`; point that
+volume at your own projects, or deploy from your machine with `hoshiko deploy --remote
+http://127.0.0.1:8788`. Data lives in the `hoshiko-data` volume, so `docker compose down` and `up` keep it.
+
+To reach the dashboard from another machine, put an HTTPS proxy in front of port 8788 or give `serve`
+a certificate (see [Dashboard and remote deploys](#dashboard-and-remote-deploys)).
+
 ## Writing an application
 
 A project has a `hoshi.toml`, Python source and a hash-locked `requirements.lock` (it can be empty).
