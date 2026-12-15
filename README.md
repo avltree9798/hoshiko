@@ -12,10 +12,28 @@ with [Kitsune](https://github.com/avltree9798/kitsune), the default framework, a
 
 The full v1 specification is in [docs/SPEC.md](docs/SPEC.md).
 
+## Installation
+
+Hoshiko is not on PyPI yet; install it from a clone. It needs CPython 3.13 and SQLite 3.35 or later on
+Linux or macOS (amd64 or arm64).
+
+```sh
+git clone https://github.com/avltree9798/hoshiko.git
+cd hoshiko
+python3.13 -m venv .venv
+source .venv/bin/activate
+pip install -e .                    # the `hoshiko` command; add ".[test]" for the test suite
+pip install kitsune-framework       # optional: the default framework for `hoshiko new` (brings Pyloquent)
+hoshiko --version
+```
+
+`-e` (editable) means a `git pull` updates the installed command. For a server, see
+[Running with Docker](#running-with-docker), or install the same way and run `hoshiko serve` under your
+service manager (systemd, launchd) as one dedicated user.
+
 ## Quick start
 
 ```sh
-pip install -e . kitsune-framework
 hoshiko new shop && cd shop                          # a Kitsune application (--template minimal for a bare one)
 hoshiko dev                                          # http://127.0.0.1:8787
 ```
@@ -249,6 +267,57 @@ with its checksummed ledger. Editing an applied file fails validation. A databas
 code rollback) is accepted; the code must be compatible with the schema.
 
 The management socket is `DATA_DIR/run/manage.sock` (directory 0700, socket 0600, peer UID checked on Linux).
+
+### Adding and updating applications
+
+One server hosts any number of applications. `hoshiko deploy PROJECT` installs the project as a new
+application if its `name` is new, or as the next version of that application if it already runs there.
+Other applications keep serving throughout.
+
+```sh
+hoshiko deploy ./shop    --data-dir /srv/hoshiko   # name = "shop"  -> new app, version 1
+hoshiko deploy ./blog    --data-dir /srv/hoshiko   # name = "blog"  -> a second app
+hoshiko deploy ./shop    --data-dir /srv/hoshiko   # shop version 2, zero downtime
+hoshiko status --data-dir /srv/hoshiko             # every app, its version and pools
+```
+
+Give each application `routes = ["shop.example.com"]` in its manifest so requests reach it by host
+name; an application without routes receives every host no other app claims. Put a TLS-terminating
+proxy (Caddy, nginx, a load balancer) in front and forward all hosts to Hoshiko's port.
+
+### Running with Docker
+
+The repository's `Dockerfile` runs `hoshiko serve` with the data directory on a volume. Applications are
+not baked into the image: each deploy builds its own virtual environment inside the volume, so you add
+and upgrade apps without rebuilding or restarting the container.
+
+```sh
+docker build -t hoshiko .
+docker run -d --init --name hoshiko -p 8787:8787 \
+    -v hoshiko-data:/data -v "$PWD/apps:/apps:ro" hoshiko
+
+docker exec hoshiko hoshiko deploy /apps/shop --data-dir /data     # deploy (or upgrade) an app
+docker exec hoshiko hoshiko status --data-dir /data
+docker exec -i hoshiko hoshiko secret put API_KEY --app shop --data-dir /data < api_key.txt
+docker exec hoshiko hoshiko tail --data-dir /data
+```
+
+Or with Compose (`compose.yaml` mounts `examples/` as `/apps`):
+
+```sh
+docker compose up -d
+docker compose exec hoshiko hoshiko deploy /apps/counter --data-dir /data
+curl -X POST localhost:8787/counters/blue
+```
+
+- Run management commands with `docker exec`: they must run as the container's `hoshiko` user, the
+  only user the management socket accepts.
+- The project directory only needs to be readable during `deploy`, which copies it into `/data`.
+- `deploy` installs each app's `requirements.lock` from PyPI, so the container needs outbound access
+  (or pass `--find-links` / `--index-url` to point at your own wheels).
+- Keep `--init` (`init: true` in Compose) and allow at least the drain deadline (30 s by default) for
+  `docker stop`, so requests finish before the container exits.
+- Back up by stopping the container and copying the volume, or online with `hoshiko backup`.
 
 ### Data directory
 
