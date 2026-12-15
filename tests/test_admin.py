@@ -159,6 +159,8 @@ def test_admin_requires_a_token(servers, tmp_path):
     assert status == 200 and b"dashboard.js" in body
     assert "frame-ancestors 'none'" in headers["content-security-policy"]
     assert _call(s.admin_url, "GET", "/api/status")[0] == 401
+    for path in ("/monaco/../_admin.py", "/monaco/vs/../../../_admin.py", "/monaco/vs/nope.js"):
+        assert _call(s.admin_url, "GET", path)[0] == 404
     assert _call(s.admin_url, "GET", "/api/status", token="hsk_abc_def")[0] == 401
     token = _token(data)
     status, _, body = _call(s.admin_url, "GET", "/api/session", token=token)
@@ -260,3 +262,74 @@ def test_admin_over_tls(servers, tmp_path):
     r = _remote(s.admin_url, token, "status", "--cacert", str(cert))
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout)["ready"] is False
+
+
+# ---------------------------------------------------------------- code editor workspace
+
+
+def test_workspace_paths_are_confined(tmp_path):
+    from hoshiko._workspace import Workspace, WorkspaceError
+
+    src = tmp_path / "deploy"
+    (src / "pkg").mkdir(parents=True)
+    (src / "hoshi.toml").write_text("x")
+    (src / "pkg" / "mod.py").write_text("y")
+    os.chmod(src / "hoshi.toml", 0o444)  # deployments are read-only
+    ws = Workspace(tmp_path / "ws")
+    ws.reset(src, 3)
+    assert ws.base_version == 3
+    assert [f["path"] for f in ws.files()] == ["hoshi.toml", "pkg/mod.py"]
+    ws.write("hoshi.toml", "edited")
+    assert ws.read("hoshi.toml") == "edited" and (src / "hoshi.toml").read_text() == "x"
+    for bad in ("../x", "/etc/passwd", "a/../../x", "", "__pycache__/x.py", ".venv/x"):
+        with pytest.raises(WorkspaceError):
+            ws.write(bad, "")
+    (ws.src / "link").symlink_to(tmp_path)
+    with pytest.raises(WorkspaceError, match="link"):
+        ws.write("link/escape.py", "")
+    assert not (tmp_path / "escape.py").exists()
+    (ws.src / "blob.bin").write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(WorkspaceError, match="not a text file"):
+        ws.read("blob.bin")
+    ws.write("new/dir/file.py", "z")
+    ws.delete("new/dir/file.py")
+    assert not (ws.src / "new").exists()
+
+
+def test_edit_and_deploy_from_the_dashboard(servers, tmp_path):
+    data = tmp_path / "data"
+    s = _admin(servers, data)
+    token = _token(data)
+    project = copy_app("lab", tmp_path / "lab")
+    assert run_cli("deploy", str(project), "--data-dir", str(data), "--no-index", timeout=300).returncode == 0
+
+    status, _, body = _call(s.admin_url, "GET", "/api/workspace?app=lab", token=token)
+    ws = json.loads(body)
+    assert status == 200 and ws["base_version"] == ws["active_version"] == 1
+    assert "impl.py" in [f["path"] for f in ws["files"]]
+    status, _, body = _call(s.admin_url, "GET", "/api/workspace/file?app=lab&path=impl.py", token=token)
+    assert json.loads(body)["content"] == 'IMPL = "v1"\n'
+    assert _call(s.admin_url, "GET", "/api/workspace/file?app=lab&path=../../control/x", token=token)[0] == 400
+    assert _call(s.admin_url, "GET", "/api/workspace?app=nope", token=token)[0] == 404
+
+    status, _, _ = _call(s.admin_url, "PUT", "/api/workspace/file", token=token,
+                         body={"app": "lab", "path": "impl.py", "content": 'IMPL = "from-editor"\n'})
+    assert status == 200
+    assert s.json("GET", "/impl")[2]["impl"] == "v1"  # saving does not deploy
+    status, _, body = _call(s.admin_url, "POST", "/api/workspace/deploy", token=token, body={"app": "lab"})
+    final = json.loads(body.splitlines()[-1])
+    assert status == 200 and final["ok"], body
+    assert final["result"]["version"] == 2
+    assert s.json("GET", "/impl")[2]["impl"] == "from-editor"
+    ws = json.loads(_call(s.admin_url, "GET", "/api/workspace?app=lab", token=token)[2])
+    assert ws["base_version"] == ws["active_version"] == 2
+
+    # A deploy from elsewhere leaves the workspace behind until it is reset.
+    (project / "impl.py").write_text('IMPL = "v3"\n')
+    assert run_cli("deploy", str(project), "--data-dir", str(data), "--no-index", timeout=300).returncode == 0
+    ws = json.loads(_call(s.admin_url, "GET", "/api/workspace?app=lab", token=token)[2])
+    assert (ws["base_version"], ws["active_version"]) == (2, 3)
+    assert _call(s.admin_url, "POST", "/api/workspace/reset", token=token, body={"app": "lab"})[0] == 200
+    body = _call(s.admin_url, "GET", "/api/workspace/file?app=lab&path=impl.py", token=token)[2]
+    assert json.loads(body)["content"] == 'IMPL = "v3"\n'
+    assert _call(s.admin_url, "GET", "/api/workspace?app=lab")[0] == 401

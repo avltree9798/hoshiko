@@ -47,6 +47,7 @@ from ._log import event
 from ._log import subscribe as log_subscribe
 from ._log import unsubscribe as log_unsubscribe
 from ._manifest import LEGACY_MANIFEST_NAME, MANIFEST_NAME
+from ._workspace import Workspace, WorkspaceError
 
 if TYPE_CHECKING:
     from ._supervisor import Supervisor
@@ -55,7 +56,7 @@ log = logging.getLogger("hoshiko.admin")
 
 TOKEN_PREFIX = "hsk_"
 DEFAULT_MAX_UPLOAD = 64 * 1024 * 1024
-MAX_JSON_BODY = 1024 * 1024
+MAX_JSON_BODY = 3 * 1024 * 1024
 MAX_HEADER_BYTES = 32 * 1024
 MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_FILES = 20_000
@@ -69,15 +70,35 @@ _STATIC = {
     "/favicon.svg": ("favicon.svg", "image/svg+xml"),
 }
 
+MONACO_VERSION = "0.52.2"
+MONACO_CDN = f"https://cdn.jsdelivr.net/npm/monaco-editor@{MONACO_VERSION}/min"
+
+
+def monaco_vendored() -> bool:
+    """Whether `scripts/vendor_monaco.py` bundled the editor into the package."""
+    return resources.files("hoshiko").joinpath("dashboard", "monaco", "vs", "loader.js").is_file()
+
+
+def _csp() -> str:
+    # The code editor (Monaco, the editor of VS Code) adds style elements at run time and runs its
+    # language services in web workers. Without a bundled copy it loads from one pinned CDN path.
+    cdn = "" if monaco_vendored() else f" https://cdn.jsdelivr.net/npm/monaco-editor@{MONACO_VERSION}/"
+    return (f"default-src 'none'; script-src 'self'{cdn}; style-src 'self' 'unsafe-inline'{cdn}; "
+            f"font-src 'self' data:{cdn}; img-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
 _SECURITY_HEADERS = [
-    ("content-security-policy",
-     "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
-     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
+    ("content-security-policy", _csp()),
     ("x-content-type-options", "nosniff"),
     ("x-frame-options", "DENY"),
     ("referrer-policy", "no-referrer"),
     ("cache-control", "no-store"),
 ]
+
+
+_MIME = {"js": "text/javascript; charset=utf-8", "css": "text/css; charset=utf-8", "ttf": "font/ttf",
+         "json": "application/json", "svg": "image/svg+xml", "txt": "text/plain; charset=utf-8"}
 
 
 class AdminError(Exception):
@@ -396,6 +417,9 @@ class AdminServer:
             writer.write(_response(200, body, ctype, keep_alive=keep_alive))
             await writer.drain()
             return keep_alive
+        if req.method == "GET" and req.path.startswith("/monaco/"):
+            await self._monaco(req, writer, keep_alive)
+            return keep_alive
         if not req.path.startswith("/api/"):
             raise AdminError(404, "not found")
         self._authenticate(req)
@@ -404,17 +428,38 @@ class AdminServer:
             await self._read_body(req, reader, writer, self.max_upload)
             await self._deploy(req, writer)
             return False
+        if route == ("POST", "/api/workspace/deploy"):
+            await self._read_body(req, reader, writer, MAX_JSON_BODY)
+            await self._deploy_workspace(req, writer)
+            return False
         if route == ("GET", "/api/logs"):
             await self._logs(req, reader, writer)
             return False
         await self._read_body(req, reader, writer, MAX_JSON_BODY)
-        result = await self._api(req)
+        if req.path.startswith("/api/workspace"):
+            result = await self._workspace_api(req)
+        else:
+            result = await self._api(req)
         writer.write(_json_response(200, result, keep_alive=keep_alive))
         await writer.drain()
         if req.method != "GET":
             event(log, "admin request", token=req.token_name, method=req.method, path=req.path,
                   app=req.query.get("app") or req.json().get("app"))
         return keep_alive
+
+    async def _monaco(self, req: _Request, writer, keep_alive: bool) -> None:
+        base = resources.files("hoshiko").joinpath("dashboard", "monaco")
+        parts = req.path[len("/monaco/"):].split("/")
+        if not parts or any(p in ("", ".", "..") or "\\" in p for p in parts):
+            raise AdminError(404, "not found")
+        target = base.joinpath(*parts)
+        if not target.is_file():
+            raise AdminError(404, "not found")
+        ctype = _MIME.get(parts[-1].rsplit(".", 1)[-1], "application/octet-stream")
+        body = target.read_bytes()
+        headers = [("content-type", ctype), ("content-length", str(len(body)))]
+        writer.write(_head(200, headers).replace(b"cache-control: no-store", b"cache-control: max-age=86400") + body)
+        await writer.drain()
 
     async def _op(self, request: dict, progress=lambda msg: None) -> dict:
         from ._supervisor import MANAGEMENT_ERRORS
@@ -428,7 +473,8 @@ class AdminServer:
         q = req.query
         match (req.method, req.path):
             case ("GET", "/api/session"):
-                return {"token": req.token_name, "url": self.sup.url, "version": _version()}
+                return {"token": req.token_name, "url": self.sup.url, "version": _version(),
+                        "monaco": "/monaco/vs" if monaco_vendored() else f"{MONACO_CDN}/vs"}
             case ("GET", "/api/status"):
                 return await self._op({"op": "status"})
             case ("POST", "/api/rollback"):
@@ -458,53 +504,105 @@ class AdminServer:
     async def _deploy(self, req: _Request, writer: asyncio.StreamWriter) -> None:
         if self.sup.dev:
             raise AdminError(400, "`hoshiko dev` serves the local project; use `hoshiko serve` for deployments")
-        uploads = self.sup.data.root / "uploads"
-        work = uploads / uuid.uuid4().hex
+        work = self.sup.data.root / "uploads" / uuid.uuid4().hex
         try:
             project = await asyncio.to_thread(extract_project, req.body, work)
             req.body = b""
-            opts = {"index_url": req.query.get("index_url") or None}
-            queue: asyncio.Queue = asyncio.Queue()
-            stream = _Stream(writer)
-            event(log, "admin deploy started", token=req.token_name, peer=req.peer)
-            task = asyncio.create_task(self.sup.deploy(project, opts, queue.put_nowait))
-            client_gone = False
-            while True:
-                getter = asyncio.create_task(queue.get())
-                done, _ = await asyncio.wait({getter, task}, return_when=asyncio.FIRST_COMPLETED)
-                if getter in done:
-                    msg = getter.result()
-                    if not client_gone:
-                        try:
-                            await stream.send({"t": "progress", "msg": msg})
-                        except (ConnectionError, OSError):
-                            client_gone = True  # the deploy carries on without its watcher
-                    continue
-                getter.cancel()
-                break
-            while not queue.empty() and not client_gone:
-                with contextlib.suppress(ConnectionError, OSError):
-                    await stream.send({"t": "progress", "msg": queue.get_nowait()})
-            await asyncio.to_thread(_remove_tree, work)  # the deployment has its own copy now
-            from ._supervisor import MANAGEMENT_ERRORS
-
-            try:
-                result = task.result()
-                final = {"t": "result", "ok": True, "result": result}
-                event(log, "admin deploy finished", token=req.token_name, app=result["name"],
-                      version=result["version"])
-            except MANAGEMENT_ERRORS as exc:
-                final = {"t": "result", "ok": False, "error": str(exc)}
-                event(log, "admin deploy failed", logging.WARNING, token=req.token_name, error=str(exc))
-            except Exception as exc:  # noqa: BLE001
-                log.exception("admin deploy failed")
-                final = {"t": "result", "ok": False, "error": f"internal error: {exc!r}"}
-            if not client_gone:
-                with contextlib.suppress(ConnectionError, OSError):
-                    await stream.send(final)
-                    await stream.close()
+            await self._run_deploy(req, writer, project, {"index_url": req.query.get("index_url") or None},
+                                   cleanup=work)
         finally:
             await asyncio.to_thread(_remove_tree, work)
+
+    async def _deploy_workspace(self, req: _Request, writer: asyncio.StreamWriter) -> None:
+        if self.sup.dev:
+            raise AdminError(400, "`hoshiko dev` serves the local project; edit it there")
+        body = req.json()
+        app = body.get("app")
+        ws = await self._workspace(app)
+        await self._run_deploy(req, writer, ws.src, {"index_url": body.get("index_url") or None},
+                               on_success=lambda r: ws.set_base(r["version"]) if r["name"] == app else None)
+
+    async def _run_deploy(self, req: _Request, writer: asyncio.StreamWriter, project: Path, opts: dict, *,
+                          cleanup: Path | None = None, on_success=None) -> None:
+        """Build and activate a project, streaming progress as NDJSON."""
+        from ._supervisor import MANAGEMENT_ERRORS
+
+        queue: asyncio.Queue = asyncio.Queue()
+        stream = _Stream(writer)
+        event(log, "admin deploy started", token=req.token_name, peer=req.peer, path=req.path)
+        task = asyncio.create_task(self.sup.deploy(project, opts, queue.put_nowait))
+        client_gone = False
+        while True:
+            getter = asyncio.create_task(queue.get())
+            done, _ = await asyncio.wait({getter, task}, return_when=asyncio.FIRST_COMPLETED)
+            if getter in done:
+                msg = getter.result()
+                if not client_gone:
+                    try:
+                        await stream.send({"t": "progress", "msg": msg})
+                    except (ConnectionError, OSError):
+                        client_gone = True  # the deploy carries on without its watcher
+                continue
+            getter.cancel()
+            break
+        while not queue.empty() and not client_gone:
+            with contextlib.suppress(ConnectionError, OSError):
+                await stream.send({"t": "progress", "msg": queue.get_nowait()})
+        if cleanup is not None:
+            await asyncio.to_thread(_remove_tree, cleanup)  # the deployment has its own copy now
+        try:
+            result = task.result()
+            if on_success is not None:
+                on_success(result)
+            final = {"t": "result", "ok": True, "result": result}
+            event(log, "admin deploy finished", token=req.token_name, app=result["name"], version=result["version"])
+        except MANAGEMENT_ERRORS as exc:
+            final = {"t": "result", "ok": False, "error": str(exc)}
+            event(log, "admin deploy failed", logging.WARNING, token=req.token_name, error=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("admin deploy failed")
+            final = {"t": "result", "ok": False, "error": f"internal error: {exc!r}"}
+        if not client_gone:
+            with contextlib.suppress(ConnectionError, OSError):
+                await stream.send(final)
+                await stream.close()
+
+    # ------------------------------------------------------------ workspaces
+
+    async def _workspace(self, app) -> Workspace:
+        if not isinstance(app, str) or app not in self.sup.apps:
+            raise AdminError(404, f"application {app!r} is not active")
+        dep = self.sup.apps[app]
+        ws = Workspace(self.sup.data.root / "workspaces" / dep.app_id)
+        if not ws.exists:
+            await asyncio.to_thread(ws.reset, dep.source_dir, dep.version)
+        return ws
+
+    async def _workspace_api(self, req: _Request) -> dict:
+        q = req.query
+        body = req.json() if req.method in ("PUT", "POST") else {}
+        app = q.get("app") or body.get("app")
+        ws = await self._workspace(app)
+        try:
+            match (req.method, req.path):
+                case ("GET", "/api/workspace"):
+                    return {"app": app, "base_version": ws.base_version, "active_version": self.sup.apps[app].version,
+                            "files": await asyncio.to_thread(ws.files)}
+                case ("GET", "/api/workspace/file"):
+                    return {"path": q.get("path"), "content": await asyncio.to_thread(ws.read, q.get("path"))}
+                case ("PUT", "/api/workspace/file"):
+                    await asyncio.to_thread(ws.write, body.get("path"), body.get("content"))
+                    return {"saved": body.get("path")}
+                case ("DELETE", "/api/workspace/file"):
+                    await asyncio.to_thread(ws.delete, q.get("path"))
+                    return {"deleted": q.get("path")}
+                case ("POST", "/api/workspace/reset"):
+                    dep = self.sup.apps[app]
+                    await asyncio.to_thread(ws.reset, dep.source_dir, dep.version)
+                    return {"base_version": dep.version}
+        except WorkspaceError as exc:
+            raise AdminError(400, str(exc)) from None
+        raise AdminError(404, "not found")
 
     async def _logs(self, req: _Request, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         app = req.query.get("app") or None

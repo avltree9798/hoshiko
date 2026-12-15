@@ -374,12 +374,25 @@ Open the admin URL in a browser and sign in with a token to get the dashboard:
 - **Overview**: server readiness and every hoshi with its version, pools and latest build.
 - **Versions**: each build with its status and error, and one-click activation of an earlier version
   (rollback).
+- **Code**: edit the hoshi's files in the browser with Monaco, the editor of VS Code, then "Save all
+  and deploy" to build them as a new version (see below).
 - **Secrets**: list, set and delete; values are never shown back.
 - **Database**: an SQL console for each database binding.
 - **Schedules**: cron triggers with "Run now", and queue depths.
 - **Configuration**: routes, variables and bindings.
 - **Live logs**: the `hoshiko tail` stream, filterable by hoshi and text.
 - **Deploy**: drop a `.tar.gz` or `.zip` of a project (with `hoshi.toml` at its top level).
+
+The code editor works on an editable copy of each hoshi's source (`DATA_DIR/workspaces/`), made from
+the active version the first time you open it; deployed versions themselves stay read-only. Saving
+changes only that copy. Deploying it runs the usual build, validation and zero-downtime switch, so a
+broken edit fails the build and the current version keeps serving, and every editor deploy is a
+version you can roll back. If the hoshi is later deployed from somewhere else, the editor says so and
+offers to load the active version's source. Files over 1 MiB and binary files are not editable.
+
+The editor loads Monaco from a pinned jsDelivr path, so the browser needs internet access. To bundle it
+instead (no CDN, stricter content policy), run `python scripts/vendor_monaco.py` before `pip install .`;
+the Docker image does this by default. Without either, the Code tab falls back to a plain text editor.
 
 `hoshiko deploy --remote` uploads the project as `deploy` would copy it, leaving out `.git`, virtual
 environments, `__pycache__`, other dot-folders and the local-only `.dev.vars` and `.env` files. The
@@ -454,6 +467,7 @@ storage/<app>/                        the application's persistent files (HOSHIK
 locks/<hh>/<sha256>.lock              per-object ownership locks (never unlinked)
 run/manage.sock
 uploads/                 projects received by the admin server while they build (removed afterwards)
+workspaces/<app>/src/    the dashboard code editor's editable copy of each application's source
 ```
 
 Object identity is `(application ID, namespace ID, object name)`; the storage key is the SHA-256 of the

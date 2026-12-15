@@ -198,7 +198,7 @@ function viewApp(name, tab) {
     shell("", [header(name), h("div", { class: "panel empty" }, "This hoshi is not active.")]);
     return;
   }
-  const tabs = [["versions", "Versions"], ["secrets", "Secrets"], ["database", "Database"],
+  const tabs = [["versions", "Versions"], ["code", "Code"], ["secrets", "Secrets"], ["database", "Database"],
     ["schedules", "Schedules"], ["config", "Configuration"]];
   tab = tabs.some(([k]) => k === tab) ? tab : "versions";
   const body = h("div");
@@ -209,7 +209,264 @@ function viewApp(name, tab) {
       h("button", { class: `tab${k === tab ? " on" : ""}`, onclick: () => { location.hash = `#/app/${encodeURIComponent(name)}/${k}`; } }, label))),
     body,
   ]);
-  ({ versions: tabVersions, secrets: tabSecrets, database: tabDatabase, schedules: tabSchedules, config: tabConfig })[tab](app, body);
+  ({ versions: tabVersions, code: tabCode, secrets: tabSecrets, database: tabDatabase, schedules: tabSchedules, config: tabConfig })[tab](app, body);
+}
+
+// ------------------------------------------------------------------ code editor
+
+let monacoPromise = null;
+
+function loadMonaco() {
+  if (monacoPromise) return monacoPromise;
+  const base = new URL(session.monaco, location.origin).href.replace(/\/$/, "");
+  monacoPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timed out")), 15000);
+    const script = document.createElement("script");
+    script.src = `${base}/loader.js`;
+    script.onerror = () => { clearTimeout(timer); reject(new Error("could not load the editor")); };
+    script.onload = () => {
+      window.MonacoEnvironment = {
+        getWorkerUrl: () => URL.createObjectURL(new Blob(
+          [`self.MonacoEnvironment={baseUrl:${JSON.stringify(base + "/../")}};importScripts(${JSON.stringify(base + "/base/worker/workerMain.js")});`],
+          { type: "text/javascript" })),
+      };
+      window.require.config({ paths: { vs: base } });
+      window.require(["vs/editor/editor.main"], () => { clearTimeout(timer); resolve(window.monaco); },
+        (err) => { clearTimeout(timer); reject(err); });
+    };
+    document.head.append(script);
+  });
+  monacoPromise.catch(() => { monacoPromise = null; });
+  return monacoPromise;
+}
+
+const LANGS = { py: "python", toml: "ini", sql: "sql", json: "json", html: "html", htm: "html", css: "css",
+  js: "javascript", mjs: "javascript", ts: "typescript", md: "markdown", yaml: "yaml", yml: "yaml",
+  sh: "shell", xml: "xml", jinja: "html", j2: "html" };
+
+function language(path) { return LANGS[path.split(".").pop().toLowerCase()] || "plaintext"; }
+
+// A small editor interface over Monaco, with a plain text area when Monaco cannot load (offline).
+async function makeEditor(host, onChange, onSave) {
+  const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+  try {
+    const monaco = await loadMonaco();
+    const ed = monaco.editor.create(host, {
+      automaticLayout: true, theme: dark ? "vs-dark" : "vs", fontSize: 13, minimap: { enabled: false },
+      scrollBeyondLastLine: false, tabSize: 4, insertSpaces: true, renderWhitespace: "selection",
+    });
+    const models = new Map();
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, onSave);
+    ed.onDidChangeModelContent(() => onChange(ed.getValue()));
+    return {
+      kind: "monaco",
+      open(path, content) {
+        let m = models.get(path);
+        if (!m) { m = monaco.editor.createModel(content, language(path), monaco.Uri.file(path)); models.set(path, m); }
+        ed.setModel(m);
+        ed.focus();
+      },
+      drop(path) { const m = models.get(path); if (m) { m.dispose(); models.delete(path); } },
+      value: () => ed.getValue(),
+      dispose() { for (const m of models.values()) m.dispose(); ed.dispose(); },
+    };
+  } catch (_) {
+    const area = h("textarea", { class: "plain-editor", spellcheck: "false", wrap: "off" });
+    area.addEventListener("input", () => onChange(area.value));
+    area.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "s") { e.preventDefault(); onSave(); }
+      if (e.key === "Tab") { e.preventDefault(); area.setRangeText("    ", area.selectionStart, area.selectionEnd, "end"); onChange(area.value); }
+    });
+    host.replaceChildren(area);
+    const buffers = new Map();
+    let current = null;
+    return {
+      kind: "plain",
+      open(path, content) {
+        if (current !== null) buffers.set(current, area.value);
+        current = path;
+        area.value = buffers.has(path) ? buffers.get(path) : content;
+        area.focus();
+      },
+      drop(path) { buffers.delete(path); if (current === path) { current = null; area.value = ""; } },
+      value: () => area.value,
+      dispose() {},
+    };
+  }
+}
+
+async function tabCode(app, body) {
+  const files = h("div", { class: "files" });
+  const host = h("div", { class: "editor-host" }, h("p", { class: "hint pad" }, "Loading the editor…"));
+  const title = h("span", { class: "mono" }, "");
+  const banner = h("div");
+  const msg = h("div");
+  const out = h("div", { class: "console", hidden: true });
+  const saved = new Map(); // path -> last saved content
+  const dirty = new Set();
+  let current = null;
+  let ws = null;
+
+  const saveBtn = h("button", { class: "btn small", disabled: true, onclick: () => save() }, "Save");
+  const delBtn = h("button", { class: "btn small danger", disabled: true, onclick: () => remove() }, "Delete");
+  const deployBtn = h("button", { class: "btn primary", onclick: () => deploy() }, "Save all and deploy");
+  const editor = await makeEditor(host,
+    (value) => {
+      if (current === null) return;
+      if (value === saved.get(current)) dirty.delete(current); else dirty.add(current);
+      renderFiles();
+      saveBtn.disabled = !dirty.has(current);
+    },
+    () => save());
+  if (editor.kind === "plain") {
+    msg.replaceChildren(h("div", { class: "hint" }, "The VS Code editor could not load (no internet access from this browser?), so this is a plain text editor. ",
+      "Bundle it on the server with ", h("code", {}, "python scripts/vendor_monaco.py"), " to work offline."));
+  }
+
+  function renderFiles() {
+    if (!ws) return;
+    files.replaceChildren(
+      h("div", { class: "files-head" }, h("span", {}, "Files"),
+        h("button", { class: "btn small", onclick: () => newFile(), title: "New file" }, "+ New")),
+      ...ws.files.map((f) => h("button", {
+        class: `file${f.path === current ? " on" : ""}`,
+        title: f.path,
+        onclick: () => open(f.path),
+      }, f.path, dirty.has(f.path) ? h("span", { class: "dirty" }, "●") : null)));
+  }
+
+  async function load() {
+    try {
+      ws = await apiJson("GET", "/api/workspace", { query: { app: app.name } });
+      banner.replaceChildren(ws.base_version !== ws.active_version ? h("div", { class: "notice" },
+        `This editor holds the source of version ${ws.base_version}, but version ${ws.active_version} is active (deployed from elsewhere). `,
+        h("button", { class: "btn small", onclick: () => reset() }, `Load version ${ws.active_version}`)) : "");
+      renderFiles();
+      if (current === null) {
+        const first = ws.files.find((f) => /^(hoshi|worker)\.toml$/.test(f.path)) || ws.files[0];
+        if (first) open(first.path);
+      }
+    } catch (ex) { msg.replaceChildren(errorBox(ex)); }
+  }
+
+  async function open(path) {
+    try {
+      if (!saved.has(path)) {
+        const r = await apiJson("GET", "/api/workspace/file", { query: { app: app.name, path } });
+        saved.set(path, r.content);
+      }
+      current = path;
+      title.textContent = path;
+      editor.open(path, saved.get(path));
+      saveBtn.disabled = !dirty.has(path);
+      delBtn.disabled = false;
+      renderFiles();
+    } catch (ex) { msg.replaceChildren(errorBox(ex)); }
+  }
+
+  async function save(path = current, quiet = false) {
+    if (path === null) return true;
+    const content = path === current ? editor.value() : null;
+    if (content === null || (!dirty.has(path) && saved.has(path))) return true;
+    try {
+      await apiJson("PUT", "/api/workspace/file", { json: { app: app.name, path, content } });
+      saved.set(path, content);
+      dirty.delete(path);
+      if (path === current) saveBtn.disabled = true;
+      if (!quiet) msg.replaceChildren(h("div", { class: "okmsg" }, `Saved ${path}. Deploy to put it live.`));
+      renderFiles();
+      return true;
+    } catch (ex) { msg.replaceChildren(errorBox(ex)); return false; }
+  }
+
+  async function newFile() {
+    const path = await prompt("New file", "Path inside the project, for example app/routes.py");
+    if (!path) return;
+    try {
+      await apiJson("PUT", "/api/workspace/file", { json: { app: app.name, path, content: "" } });
+      saved.set(path, "");
+      await load();
+      open(path);
+    } catch (ex) { msg.replaceChildren(errorBox(ex)); }
+  }
+
+  async function remove() {
+    if (current === null) return;
+    const path = current;
+    if (!await modal(`Delete ${path}?`, "It is removed from the editor's copy. The running version keeps it until you deploy.", "Delete", true)) return;
+    try {
+      await apiJson("DELETE", "/api/workspace/file", { query: { app: app.name, path } });
+      editor.drop(path); saved.delete(path); dirty.delete(path);
+      current = null; title.textContent = ""; delBtn.disabled = true; saveBtn.disabled = true;
+      await load();
+    } catch (ex) { msg.replaceChildren(errorBox(ex)); }
+  }
+
+  async function reset() {
+    if (dirty.size && !await modal("Discard unsaved changes?", `${dirty.size} file(s) have unsaved changes.`, "Discard", true)) return;
+    if (!await modal(`Load version ${ws.active_version}?`, "The editor's copy is replaced by the source of the active version. Saved but undeployed edits are lost.", "Replace", true)) return;
+    try {
+      await apiJson("POST", "/api/workspace/reset", { json: { app: app.name } });
+      for (const p of saved.keys()) editor.drop(p);
+      saved.clear(); dirty.clear(); current = null; title.textContent = "";
+      await load();
+    } catch (ex) { msg.replaceChildren(errorBox(ex)); }
+  }
+
+  async function deploy() {
+    if (current !== null && dirty.has(current) && !await save(current, true)) return;
+    if (dirty.size) {
+      msg.replaceChildren(errorBox(new Error(`Save or discard the other edited files first: ${[...dirty].join(", ")}`)));
+      return;
+    }
+    deployBtn.disabled = true;
+    out.hidden = false;
+    out.replaceChildren();
+    const line = (text, cls) => { out.append(h("div", { class: `line ${cls || ""}` }, h("span", { class: "t" }, new Date().toLocaleTimeString()), text)); out.scrollTop = out.scrollHeight; };
+    const ctl = new AbortController();
+    const prev = stopStream;
+    stopStream = () => { ctl.abort(); if (prev) prev(); };
+    try {
+      const res = await api("POST", "/api/workspace/deploy", { json: { app: app.name }, signal: ctl.signal });
+      for await (const item of ndjson(res)) {
+        if (item.t === "progress") line(item.msg);
+        else if (item.t === "result" && item.ok) {
+          line(`${item.result.name} version ${item.result.version} is live`, "done");
+          await refresh();
+          await load();
+        } else if (item.t === "result") line(item.error, "fail");
+      }
+    } catch (ex) { if (ex.name !== "AbortError") line(ex.message, "fail"); }
+    if (stopStream && !ctl.signal.aborted) stopStream = prev;
+    deployBtn.disabled = false;
+  }
+
+  window.onbeforeunload = () => (dirty.size ? true : undefined);
+  const prevStop = stopStream;
+  stopStream = () => { window.onbeforeunload = null; editor.dispose(); if (prevStop) prevStop(); };
+
+  body.append(
+    banner,
+    h("div", { class: "code" }, files,
+      h("div", { class: "code-main" },
+        h("div", { class: "code-bar" }, title, h("span", { class: "spacer" }), saveBtn, delBtn, deployBtn),
+        host)),
+    msg, out);
+  load();
+}
+
+function prompt(title, hint) {
+  return new Promise((resolve) => {
+    const input = h("input", { type: "text", spellcheck: "false", autocomplete: "off" });
+    const close = (v) => { back.remove(); resolve(v); };
+    const back = h("div", { class: "modal-back" },
+      h("form", { class: "modal", onsubmit: (e) => { e.preventDefault(); close(input.value.trim()); } },
+        h("h2", {}, title), h("p", {}, hint), input,
+        h("div", { class: "actions" }, h("button", { class: "btn primary", type: "submit" }, "Create"),
+          h("button", { class: "btn", type: "button", onclick: () => close(null) }, "Cancel"))));
+    document.body.append(back);
+    input.focus();
+  });
 }
 
 function tabVersions(app, body) {
