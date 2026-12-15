@@ -44,7 +44,11 @@ environment with only what `requirements.lock` lists. Generate the lock once (an
 uv pip compile requirements.txt --universal --python-version 3.13 --generate-hashes -o requirements.lock
 hoshiko serve --data-dir ~/hoshiko-server                    # terminal 1
 hoshiko deploy . --data-dir ~/hoshiko-server                 # terminal 2
+python shokunin key:generate --show | hoshiko secret put APP_KEY --app bookshelf --data-dir ~/hoshiko-server
 ```
+
+The deployed app has no `.env`: Kitsune reads `APP_KEY` (needed for cookies and sessions) and any other
+settings from Hoshiko's vars and secrets. Until `APP_KEY` is set, pages return 500.
 
 ## Change the schema
 
