@@ -1,0 +1,11 @@
+name = "lab"
+entrypoint = "app:fetch"
+python = "3.13"
+
+[durable_objects.lab]
+class = "app:Lab"
+namespace_id = "lab-v1"
+
+[databases.store]
+database_id = "store-v1"
+migrations = "migrations/store"

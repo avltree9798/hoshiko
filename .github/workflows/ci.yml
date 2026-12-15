@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: ${{ matrix.target }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Latest runners for each release target.
+          - { target: linux-amd64, os: ubuntu-24.04 }
+          - { target: linux-arm64, os: ubuntu-24.04-arm }
+          - { target: darwin-arm64, os: macos-15 }
+          - { target: darwin-amd64, os: macos-15-intel }
+          # Declared minimum platform versions.
+          - { target: linux-amd64, os: ubuntu-22.04 }
+          - { target: linux-arm64, os: ubuntu-22.04-arm }
+          - { target: darwin-arm64, os: macos-14 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install
+        run: python -m pip install -e ".[test]"
+      - name: Platform report
+        run: |
+          python - <<'PY'
+          import platform, sqlite3, sys
+          from hoshiko._build import target_name
+          print("target", target_name(), "expected", "${{ matrix.target }}")
+          assert target_name() == "${{ matrix.target }}"
+          print("python", sys.version)
+          print("sqlite", sqlite3.sqlite_version)
+          print("libc", platform.libc_ver(), "mac", platform.mac_ver()[0])
+          PY
+      - name: Test
+        run: python -m pytest -q -p no:cacheprovider
