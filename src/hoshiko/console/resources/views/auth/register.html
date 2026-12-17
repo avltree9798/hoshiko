@@ -13,7 +13,9 @@
   {{ csrf_field() }}
   {% if invite %}<input type="hidden" name="invite" value="{{ invite }}">{% endif %}
   {% if first %}
-  <p class="hint"><strong>Set up this server.</strong> Nobody has an account yet, so the account you create now becomes the owner. Owners invite the rest of the team.</p>
+  <p class="hint"><strong>Set up this server.</strong> Run <code>hoshiko console-setup --data-dir DIR</code> on the server, then enter the code here to create the owner account.</p>
+  <label for="setup_code">Setup code</label>
+  <input type="password" id="setup_code" name="setup_code" autocomplete="off" required>
   {% else %}
   <p class="hint">You have been invited to this Hoshiko server. Create your account to continue.</p>
   {% endif %}
@@ -25,7 +27,7 @@
   <input type="password" id="password" name="password" autocomplete="new-password" minlength="10" required>
   <label for="password_confirmation">Repeat password</label>
   <input type="password" id="password_confirmation" name="password_confirmation" autocomplete="new-password" required>
-  {% for field in ['name', 'email', 'password'] %}{% if errors.has(field) %}<div class="error">{{ errors.first(field) }}</div>{% endif %}{% endfor %}
+  {% for field in ['setup_code', 'name', 'email', 'password'] %}{% if errors.has(field) %}<div class="error">{{ errors.first(field) }}</div>{% endif %}{% endfor %}
   <div class="actions"><button class="btn primary" type="submit">{% if first %}Create owner account{% else %}Create account{% endif %}</button></div>
   {% if not first %}<p class="hint">Already have an account? <a href="/login">Sign in</a></p>{% endif %}
 </form>

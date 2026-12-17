@@ -84,7 +84,8 @@ hoshiko deploy examples/counter --data-dir ./data
 curl -X POST http://127.0.0.1:8787/counters/blue   # {"value":1}
 ```
 
-Open <http://127.0.0.1:8788> and create your account: the first account on a server becomes its owner.
+Run `hoshiko console-setup --data-dir ./data`, then open <http://127.0.0.1:8788> and enter the
+setup code to create the owner account.
 You get the overview, versions and rollback, the code editor, secrets, the SQL console and live logs.
 Deploy more hoshi from the dashboard's Deploy page, from its Code tab, or from any terminal with an API
 token from the dashboard's API tokens page:
@@ -105,7 +106,9 @@ docker compose exec hoshiko hoshiko deploy /apps/counter --data-dir /data
 curl -X POST http://127.0.0.1:8787/counters/blue
 ```
 
-Then open <http://127.0.0.1:8788> and create the owner account. `compose.yaml` mounts `examples/` as `/apps`; point that
+Run `docker compose exec hoshiko hoshiko console-setup --data-dir /data`, then open
+<http://127.0.0.1:8788> and enter the setup code to create the owner account.
+`compose.yaml` mounts `examples/` as `/apps`; point that
 volume at your own projects, or deploy from your machine with `hoshiko deploy --remote
 http://127.0.0.1:8788`. Data lives in the `hoshiko-data` volume, so `docker compose down` and `up` keep it.
 
@@ -422,8 +425,10 @@ URL says what is missing, and the API keeps working). It does not appear in `hos
 any of your routes. Its accounts, invites and sign-in sessions live in its own D1 database,
 `hoshiko-console`, in the data directory.
 
-- **Accounts**: the first person to open a new server's dashboard creates the owner account. After
-  that, sign-up needs an invite: Team → "Create invite link" makes a one-time link that expires in 7
+- **Accounts**: on a new server, the operator runs `hoshiko console-setup --data-dir DIR` as the
+  service user and enters the code on the dashboard registration page. The code expires after 15
+  minutes, on restart, or when a replacement is issued. Once the owner exists, sign-up needs an
+  invite: Team → "Create invite link" makes a one-time link that expires in 7
   days. Passwords (at least 10 characters) are stored as scrypt hashes. Five wrong passwords for an
   email from one address lock it out for five minutes. The owner can remove people, which also revokes
   their API tokens.
@@ -474,6 +479,9 @@ Security:
 - A token is full control of the server: it can deploy code that runs as the server's user. Create one
   per person or CI job, and revoke it with `hoshiko token revoke NAME` (`hoshiko token list` shows when
   each was last used). Only a SHA-256 digest of each token is stored.
+- Dashboard accounts can also deploy code. Give accounts and tokens only to people and automation
+  you trust with the service user's privileges. Run mutually untrusted applications in separate
+  OS-isolated instances with separate data directories.
 - The admin server refuses a non-loopback address without TLS. Either give it a certificate
   (`--admin-tls-cert cert.pem --admin-tls-key key.pem`; clients trust a private CA with `--cacert` or
   `HOSHIKO_CACERT`), or keep it on 127.0.0.1 behind an HTTPS reverse proxy, for example with Caddy:
@@ -485,7 +493,8 @@ Security:
   scripts. The dashboard reaches the server through its management socket, which only it is given.
 - Uploads are capped at 64 MiB (`--admin-max-upload MIB`). Archives may hold only regular files and
   folders, and paths that escape the project are rejected.
-- Secrets are still stored unencrypted in the data directory: protect it and its backups.
+- Secrets are stored unencrypted by Hoshiko. Use encrypted storage and backups when you need
+  encryption at rest. Run the service as a dedicated account that owns its private data directory.
 
 ### Running with Docker
 
@@ -519,12 +528,24 @@ curl -X POST localhost:8787/counters/blue
   (or pass `--find-links` / `--index-url` to point at your own wheels).
 - Keep `--init` (`init: true` in Compose) and allow at least the drain deadline (30 s by default) for
   `docker stop`, so requests finish before the container exits.
-- Back up by stopping the container and copying the volume, or online with `hoshiko backup`.
+- For a whole-server backup, stop the service and copy the entire data directory or volume,
+  including its control database. Rehearse restoring to a separate instance with the same data path
+  and runtime version; verify sign-in, deployed versions, and a known application read. For an
+  individual kura or database, use `hoshiko backup` online.
 - The image also starts the admin server on port 8788 inside the container. Publish it only on the
   host's loopback (`-p 127.0.0.1:8788:8788`, as `compose.yaml` does) and put an HTTPS proxy in front to
   reach it from elsewhere; never publish it on a public interface, because inside the container it
-  speaks plain HTTP. The first visitor creates the owner account; a token without the browser is
+  speaks plain HTTP. To set up the first owner, run
+  `docker exec hoshiko hoshiko console-setup --data-dir /data`. A token without the browser is
   `docker exec hoshiko hoshiko token create NAME --data-dir /data`.
+
+The image uses a digest-pinned Python base and installs hash-locked server dependencies. To refresh
+the lock after reviewing dependency updates:
+
+```sh
+uv pip compile pyproject.toml requirements-server.in --extra console --universal --python-version 3.13 \
+    --only-binary :all: --generate-hashes --no-annotate --no-header -o requirements-server.lock
+```
 
 ### Data directory
 

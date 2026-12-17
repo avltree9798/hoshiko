@@ -13,7 +13,7 @@ from urllib.parse import urlencode, urlsplit
 
 import pytest
 
-from conftest import wait_for
+from conftest import run_cli, wait_for
 
 pytestmark = pytest.mark.skipif(importlib.util.find_spec("kitsune") is None, reason="Kitsune is not installed")
 
@@ -82,12 +82,24 @@ def test_owner_signs_up_then_invites(servers, tmp_path, monkeypatch):
 
     # A form without the CSRF token is refused.
     assert owner.request("POST", "/register", form={"name": "x"})[0] == 419
-    status, headers, _ = owner.submit("/register", "/register", {
+    fields = {
         "name": "Ada", "email": "Ada@Example.com", "password": "correct horse 1",
-        "password_confirmation": "correct horse 1"})
+        "password_confirmation": "correct horse 1"}
+    status, headers, _ = owner.submit("/register", "/register", fields)
+    assert status == 302 and headers["location"].endswith("/register")
+    assert "Enter a valid dashboard setup code" in owner.request("GET", "/register")[2]
+
+    setup_args = ("console-setup", "--data-dir", str(tmp_path / "data"))
+    previous, setup = run_cli(*setup_args), run_cli(*setup_args)
+    assert previous.returncode == setup.returncode == 0, (previous.stderr, setup.stderr)
+    status, headers, _ = owner.submit("/register", "/register", dict(fields, setup_code=previous.stdout.strip()))
+    assert status == 302 and headers["location"].endswith("/register")
+
+    status, headers, _ = owner.submit("/register", "/register", dict(fields, setup_code=setup.stdout.strip()))
     assert status == 302 and headers["location"].endswith("/"), headers
     status, _, page = owner.request("GET", "/")
     assert status == 200 and "ada@example.com" in page and "owner" in page
+    assert run_cli(*setup_args).returncode == 1
 
     # The dashboard API speaks to the server, with the session and the CSRF header.
     status, _, body = owner.request("GET", "/console/api/status", headers={"accept": "application/json"})

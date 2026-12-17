@@ -7,13 +7,14 @@
 #
 # Port 8788 is the admin dashboard and remote-deploy API. It speaks plain HTTP inside the
 # container, so publish it on the host's loopback only and put an HTTPS proxy in front:
+#   docker exec hoshiko hoshiko console-setup --data-dir /data   (first dashboard account)
 #   docker exec hoshiko hoshiko token create laptop --data-dir /data
 #   hoshiko deploy --remote https://deploy.example.com   (with HOSHIKO_TOKEN set)
 #
 # Applications are not baked into the image: each `hoshiko deploy` builds its own virtual
 # environment (from the app's requirements.lock) inside /data, so apps can be added and
 # upgraded without rebuilding or restarting the container.
-FROM python:3.13-slim
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -21,15 +22,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1
 
 WORKDIR /opt/hoshiko
+COPY requirements-server.lock ./
+RUN pip install --require-hashes --only-binary=:all: -r requirements-server.lock
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install ".[console]" && rm -rf /opt/hoshiko/src /opt/hoshiko/build
+RUN pip install --no-deps --no-build-isolation . && pip check \
+    && rm -rf /opt/hoshiko/src /opt/hoshiko/build
 
 # The supervisor and every `hoshiko` management command must run as the same user:
 # the management socket only accepts its own user.
 RUN useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin hoshiko \
-    && mkdir -p /data /apps \
-    && chown hoshiko:hoshiko /data
+    && mkdir -p /apps \
+    && install -d -m 0700 -o hoshiko -g hoshiko /data
 USER hoshiko
 
 VOLUME ["/data"]

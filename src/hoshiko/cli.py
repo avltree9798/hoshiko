@@ -388,6 +388,17 @@ def cmd_rollback(args) -> int:
     return _mgmt(args, {"op": "rollback", "app": args.app, "version": args.version})
 
 
+def cmd_console_setup(args) -> int:
+    try:
+        result = management_request(Path(args.data_dir), {"op": "console_setup_issue"})
+    except ManagementClientError as exc:
+        print(f"hoshiko: {exc}", file=sys.stderr)
+        return 1
+    print(result["code"])
+    print("hoshiko: enter this code on the dashboard's registration page within 15 minutes.", file=sys.stderr)
+    return 0
+
+
 def cmd_token(args) -> int:
     if args.action == "list":
         return _mgmt(args, {"op": "token_list"})
@@ -619,6 +630,10 @@ def build_parser() -> argparse.ArgumentParser:
             a.add_argument("name")
         a.add_argument("--data-dir", required=True)
         a.set_defaults(func=cmd_token, remote=None)
+
+    console_setup = sub.add_parser("console-setup", help="issue a short-lived code to create the dashboard owner")
+    console_setup.add_argument("--data-dir", required=True)
+    console_setup.set_defaults(func=cmd_console_setup)
 
     health = sub.add_parser("health", help="liveness or readiness check (exit status)")
     health.add_argument("check", choices=["live", "ready"])

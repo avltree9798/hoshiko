@@ -465,16 +465,16 @@ class AdminServer:
         from ._console_host import CONSOLE_APP
 
         dep = self.sup.apps.get(CONSOLE_APP)
-        if dep is None or CONSOLE_APP in self.sup.paused:
+        if not self.sup.console_ready or dep is None or CONSOLE_APP in self.sup.paused:
             problem = self.sup.console_problem
             text = (f"The Hoshiko dashboard is unavailable: {problem}" if problem
                     else "The Hoshiko dashboard is starting. This page refreshes by itself.")
             page = (f"<!DOCTYPE html><html><head><meta charset=utf-8><title>Hoshiko</title>"
                     f"{'' if problem else '<meta http-equiv=refresh content=2>'}</head>"
                     f"<body style='font:15px system-ui;padding:40px'><p>{html.escape(text)}</p></body></html>")
-            writer.write(_response(503, page.encode(), "text/html; charset=utf-8", keep_alive=keep_alive))
+            writer.write(_response(503, page.encode(), "text/html; charset=utf-8", keep_alive=False))
             await writer.drain()
-            return keep_alive
+            return False
         await self._read_body(req, reader, writer, self.max_upload)
         scheme = "https" if self.ssl else "http"
         host = req.headers.get("host") or f"{self.host}:{self.port}"

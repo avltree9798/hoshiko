@@ -1,6 +1,6 @@
 # docker compose up -d
 # docker compose exec hoshiko hoshiko deploy /apps/counter --data-dir /data
-# docker compose exec hoshiko hoshiko token create laptop --data-dir /data   # then open http://127.0.0.1:8788
+# docker compose exec hoshiko hoshiko console-setup --data-dir /data  # then open http://127.0.0.1:8788
 services:
   hoshiko:
     build: .

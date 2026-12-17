@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import itertools
 import json
 import logging
@@ -628,6 +629,8 @@ class Supervisor:
         self.admin = None
         self.jobs = Jobs()
         self.console_problem: str | None = None
+        self.console_ready = False
+        self.console_setup: tuple[bytes, float] | None = None
         self.upload_tickets: dict[str, tuple[float, str | None, str | None]] = {}
         self.log_ring = LogRing()
         self.dir_lock: FileLock | None = None
@@ -727,6 +730,7 @@ class Supervisor:
         digest = "console:" + await asyncio.to_thread(console_digest)
         current = next((i for i in self.control.active_all() if i["name"] == CONSOLE_APP), None)
         if current is not None and current["source_digest"] == digest and CONSOLE_APP in self.apps:
+            self.console_ready = True
             return
         app_id = self.control.application_id(CONSOLE_APP)
         if "APP_KEY" not in self.control.secrets(app_id):
@@ -737,6 +741,8 @@ class Supervisor:
         except MANAGEMENT_ERRORS as exc:
             self.console_problem = f"the dashboard failed to start: {exc}"
             log_console_problem(self.console_problem)
+        else:
+            self.console_ready = True
 
     async def _forever(self, loop_fn) -> None:
         """Run a background loop, restarting it (after logging) if it fails."""
@@ -1456,6 +1462,25 @@ class Supervisor:
             return await self._secret_op(op, req)
         if op == "rollback":
             return await self.rollback(req.get("app"), req.get("version"), progress)
+        if op == "console_setup_issue":
+            if self.admin is None:
+                raise ManagementError("enable the admin server with `hoshiko serve --admin` first")
+            if not self.console_ready:
+                raise ManagementError(self.console_problem or "the dashboard is still starting; try again shortly")
+            result = await self._db_execute({"app": CONSOLE_APP, "database": "DB",
+                                             "sql": "SELECT id FROM users LIMIT 1"})
+            if result["results"][0]["rows"]:
+                raise ManagementError("the dashboard already has an account; use a team invite")
+            code = secrets.token_urlsafe(32)
+            self.console_setup = hashlib.sha256(code.encode()).digest(), time.monotonic() + 15 * 60
+            return {"code": code}
+        if op == "console_setup_check":
+            pending = self.console_setup
+            code = req.get("code")
+            valid = (pending is not None and time.monotonic() < pending[1]
+                     and isinstance(code, str) and len(code) <= 64 and code.isascii()
+                     and secrets.compare_digest(pending[0], hashlib.sha256(code.encode()).digest()))
+            return {"valid": valid}
         if op == "token_create":
             from ._admin import new_token
 
@@ -1562,6 +1587,8 @@ class Supervisor:
             raise ManagementError("`hoshiko dev` has no versions to roll back to")
         async with self.deploy_lock:
             current = self._require_active(app)
+            if current.manifest.name == CONSOLE_APP:
+                raise ManagementError("the dashboard is versioned with Hoshiko; roll back the Hoshiko installation")
             history = {d["version"]: d for d in self.control.deployments(current.app_id)}
             if version is None:
                 earlier = [v for v, d in history.items()

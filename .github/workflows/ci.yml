@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: ${{ matrix.target }} (${{ matrix.os }})
@@ -21,8 +24,10 @@ jobs:
           - { target: linux-amd64, os: ubuntu-22.04 }
           - { target: linux-arm64, os: ubuntu-22.04-arm }
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
       - name: Install
@@ -46,11 +51,13 @@ jobs:
     name: kitsune + pyloquent (ubuntu-24.04)
     runs-on: ubuntu-24.04
     env:
-      PYLOQUENT_REF: master
-      KITSUNE_REF: main
+      PYLOQUENT_REF: 573e13133eab979520d2774b7247193666ce4409
+      KITSUNE_REF: 8d1c9346982433daa31d8a94f7d3c4b089c96120
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
       - name: Install
@@ -70,8 +77,10 @@ jobs:
     name: docker image (ubuntu-24.04)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
       - name: Build
@@ -96,13 +105,18 @@ jobs:
           test "$(curl -s -X POST localhost:8787/counters/blue)" = '{"value":4}'
           docker exec hoshiko hoshiko status --data-dir /data
           # Remote deploy through the admin server, from the host, as a third version.
-          # The dashboard is a Kitsune hoshi deployed by the server itself; the first visitor creates the owner.
+          # The dashboard is a Kitsune hoshi deployed by the server itself.
           for i in $(seq 120); do test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8788/register)" = 200 && break; sleep 1; done
-          curl -sf localhost:8788/register | grep -q "becomes the owner"
+          curl -sf localhost:8788/register | grep -q 'name="setup_code"'
+          docker exec hoshiko hoshiko console-setup --data-dir /data > /dev/null
           curl -sf localhost:8788/static/dashboard.js > /dev/null
           curl -sf localhost:8788/monaco/vs/loader.js > /dev/null   # the code editor is bundled
           test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8788/api/status)" = 401
-          export HOSHIKO_TOKEN="$(docker exec hoshiko hoshiko token create ci --data-dir /data)"
+          set +x
+          HOSHIKO_TOKEN="$(docker exec hoshiko hoshiko token create ci --data-dir /data)"
+          echo "::add-mask::$HOSHIKO_TOKEN"
+          export HOSHIKO_TOKEN
+          set -x
           python -m venv /tmp/cli && /tmp/cli/bin/pip install -q .
           /tmp/cli/bin/hoshiko deploy examples/counter --remote http://127.0.0.1:8788
           /tmp/cli/bin/hoshiko status --remote http://127.0.0.1:8788 | grep -q '"version": 3'
@@ -119,8 +133,10 @@ jobs:
     name: bookshelf deploy (ubuntu-24.04)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.13"
       - name: Install

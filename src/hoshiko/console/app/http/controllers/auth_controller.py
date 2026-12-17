@@ -1,6 +1,6 @@
 """Sign-up, sign-in and sign-out.
 
-The first account created on a server becomes its owner. After that, a new
+The operator authorizes the first account with a local setup code. After that, a new
 account needs a one-time invite link from someone already signed in: every
 account can deploy code to the server, so sign-up is never open to strangers.
 """
@@ -12,11 +12,14 @@ from datetime import datetime, timezone
 
 from kitsune.facades import Auth, Hash, RateLimiter
 from kitsune.helpers import redirect, view
-from kitsune.validation import Password
+from kitsune.validation import Password, ValidationException
+
+from hoshiko import get_env
 
 from app.http.controllers.controller import Controller
 from app.models.invite import Invite
 from app.models.user import User
+from app.services import hoshiko
 
 MAX_ATTEMPTS = 5
 DECAY_SECONDS = 300
@@ -78,31 +81,56 @@ class AuthController(Controller):
         if await RateLimiter.too_many_attempts(key, 10):
             return redirect("/register").with_errors({"email": ["Too many sign-ups from this address. Try later."]})
         await RateLimiter.hit(key, 3600)
-        data = await request.validate({
-            "name": "required|string|max:100",
-            "email": "required|email|max:255",
-            "password": ["required", "confirmed", Password.min(10)],
-        })
+        try:
+            data = await request.validate({
+                "name": "required|string|max:100",
+                "email": "required|email|max:255",
+                "password": ["required", "confirmed", Password.min(10)],
+            })
+        except ValidationException as exc:
+            if request.input("setup_code") is None or request.expects_json():
+                raise
+            # Kitsune's default validation handler flashes unknown form fields, including setup codes.
+            return redirect("/register").with_errors(exc.errors).with_input({
+                name: request.input(name) for name in ("name", "email")
+            })
         email = data["email"].strip().lower()
         first = await User.count() == 0
-        invite = None
-        if not first:
-            invite = await find_invite(request.input("invite"))
-            if invite is None:
-                return redirect("/register").with_errors(
-                    {"email": ["Sign-up needs a valid invite link from someone on this server."]})
+        if first:
+            code = request.input("setup_code")
+            if not isinstance(code, str) or len(code) > 64 or not code.isascii():
+                return self._invalid_setup_code()
+            if not (await hoshiko.call("console_setup_check", code=code.strip()))["valid"]:
+                return self._invalid_setup_code()
+            now = datetime.now(timezone.utc)
+            # Check that the table is empty in the same statement that creates the owner.
+            row = await get_env().DB.prepare(
+                "INSERT INTO users (name, email, password, role, created_at, updated_at) "
+                "SELECT ?, ?, ?, 'owner', ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) RETURNING id"
+            ).bind(data["name"].strip(), email, Hash.make(data["password"]), now.isoformat(), now.isoformat()).first()
+            if row is None:
+                return redirect("/login")
+            await Auth.login(await User.find(row["id"]))
+            return redirect("/")
+        invite = await find_invite(request.input("invite"))
+        if invite is None:
+            return redirect("/register").with_errors(
+                {"email": ["Sign-up needs a valid invite link from someone on this server."]})
         if await User.where("email", email).exists():
-            target = f"/register?invite={request.input('invite')}" if invite else "/register"
+            target = f"/register?invite={request.input('invite')}"
             return redirect(target).with_errors({"email": ["An account with this email already exists."]}) \
                 .with_input({"name": data["name"]})
         user = await User.create({"name": data["name"].strip(), "email": email,
-                                  "password": Hash.make(data["password"]), "role": "owner" if first else "member"})
-        if invite is not None:
-            invite.used_at = datetime.now(timezone.utc)
-            invite.used_by = user.id
-            await invite.save()
+                                  "password": Hash.make(data["password"]), "role": "member"})
+        invite.used_at = datetime.now(timezone.utc)
+        invite.used_by = user.id
+        await invite.save()
         await Auth.login(user)
         return redirect("/")
+
+    @staticmethod
+    def _invalid_setup_code():
+        return redirect("/register").with_errors({"setup_code": ["Enter a valid dashboard setup code."]})
 
     async def logout(self, request):
         await Auth.logout()
