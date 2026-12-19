@@ -134,13 +134,18 @@ class Manifest:
     queue_consumers: dict[str, QueueConsumer] = field(default_factory=dict)  # queue name -> consumer
     services: dict[str, str] = field(default_factory=dict)  # binding -> application name
 
+    workflows: dict = field(default_factory=dict)
+    assets: dict = field(default_factory=dict)
+    ratelimits: dict[str, dict] = field(default_factory=dict)
+
     def binding_names(self) -> set[str]:
         return (set(self.durable_objects) | set(self.databases) | set(self.kv_namespaces) | set(self.r2_buckets)
-                | set(self.queue_producers) | set(self.services))
+                | set(self.queue_producers) | set(self.services) | set(self.ratelimits) | set(self.workflows) | ({self.assets["binding"]} if self.assets.get("binding") else set()))
 
     def to_dict(self) -> dict:
         return {
             "name": self.name,
+            "workflows":dict(self.workflows),
             "entrypoint": self.entrypoint,
             "python": self.python,
             "interface": self.interface,
@@ -154,6 +159,8 @@ class Manifest:
                 "producers": [{"binding": b, "queue": q} for b, q in self.queue_producers.items()],
                 "consumers": [c.to_dict() for c in self.queue_consumers.values()],
             },
+            **({"assets":dict(self.assets)} if self.assets else {}),
+            "ratelimits": [{"binding": b, **s} for b, s in self.ratelimits.items()],
             "services": [{"binding": b, "service": n} for b, n in self.services.items()],
             "durable_objects": {
                 b.binding: {"class": b.class_target, "namespace_id": b.namespace_id}
@@ -200,7 +207,7 @@ def _validate(data: dict, *, source: str) -> Manifest:
 
 def _validate_internal(data: dict, *, source: str) -> Manifest:
     known = {"name", "entrypoint", "python", "interface", "vars", "durable_objects", "databases", "routes",
-             "triggers", "kv_namespaces", "r2_buckets", "queues", "services"}
+             "triggers", "kv_namespaces", "r2_buckets", "queues", "services", "ratelimits", "assets", "workflows"}
     unknown = set(data) - known
     if unknown:
         names = {old: new for new, old in _SECTION_ALIASES.items()}
@@ -299,7 +306,7 @@ def _validate_internal(data: dict, *, source: str) -> Manifest:
                     interface=interface, vars=variables, routes=extra["routes"], crons=extra["crons"],
                     scheduled_handler=extra["scheduled_handler"], kv_namespaces=extra["kv"], r2_buckets=extra["r2"],
                     queue_producers=extra["producers"], queue_consumers=extra["consumers"],
-                    services=extra["services"])
+                    services=extra["services"], ratelimits=extra["ratelimits"], assets=extra["assets"], workflows=extra["workflows"])
 
 
 _ROUTE = re.compile(r"^(\*|(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*)$")
@@ -342,6 +349,31 @@ def _validate_extras(data: dict, source: str, taken: set[str]) -> dict:
             raise ManifestError(f"{source}: binding {binding!r} is declared more than once")
         used.add(binding)
 
+    workflows=data.get("workflows",{})
+    if not isinstance(workflows,dict): raise ManifestError(f"{source}: workflows must be a table")
+    workflow_ids=set()
+    for binding,spec in workflows.items():
+        claim(binding)
+        if not isinstance(spec,dict): raise ManifestError(f"{source}: workflow binding must be a table")
+        _keys(spec,{"class","id"},"workflows",source)
+        if 'id' in spec and (not isinstance(spec['id'],str) or not _NAMESPACE_ID.fullmatch(spec['id'])):
+            raise ManifestError(f"{source}: workflow id must be a stable identifier")
+        _target(spec.get("class"),"workflow class",source)
+        identity=spec.get('id',spec.get('class'))
+        if identity in workflow_ids: raise ManifestError(f"{source}: workflows with the same class need distinct explicit IDs")
+        workflow_ids.add(identity)
+
+    assets = data.get("assets", {})
+    if not isinstance(assets,dict): raise ManifestError(f"{source}: assets must be a table")
+    _keys(assets,{"directory","binding","worker_first","not_found_handling"},"assets",source)
+    if assets:
+        directory=assets.get("directory")
+        if not isinstance(directory,str) or not directory or Path(directory).is_absolute() or any(p.startswith('.') for p in Path(directory).parts):
+            raise ManifestError(f"{source}: assets.directory must be a relative public directory")
+        if "binding" in assets: claim(assets["binding"])
+        if type(assets.get("worker_first",False)) is not bool or assets.get("not_found_handling","404") not in ("404","spa"):
+            raise ManifestError(f"{source}: invalid assets routing configuration")
+
     routes = data.get("routes", [])
     if not isinstance(routes, list) or not all(isinstance(r, str) and _ROUTE.match(r) for r in routes):
         raise ManifestError(f"{source}: routes must be a list of host names, '*.example.com' patterns or '*'")
@@ -361,6 +393,24 @@ def _validate_extras(data: dict, source: str, taken: set[str]) -> dict:
     handler = triggers.get("handler")
     if handler is not None:
         _target(handler, "triggers.handler", source)
+
+    ratelimits = {}
+    for spec in _table_list(data, "ratelimits", source):
+        where = "[[ratelimits]]"
+        _keys(spec, {"binding", "namespace_id", "simple"}, where, source)
+        claim(spec.get("binding", ""))
+        ns = spec.get("namespace_id")
+        if not isinstance(ns, str) or not _NAMESPACE_ID.fullmatch(ns):
+            raise ManifestError(f"{source}: ratelimits.namespace_id must be 1-128 letters, digits, '.', '_' or '-'")
+        simple = spec.get("simple")
+        if not isinstance(simple, dict):
+            raise ManifestError(f"{source}: ratelimits.simple must be a table")
+        _keys(simple, {"limit", "period"}, where + ".simple", source)
+        limit = _number(simple, "limit", None, 1, 1_000_000_000, where, source, integer=True)
+        period = _number(simple, "period", None, 10, 60, where, source, integer=True)
+        if period not in (10, 60):
+            raise ManifestError(f"{source}: ratelimits.simple.period must be 10 or 60")
+        ratelimits[spec["binding"]] = {"namespace_id": ns, "simple": {"limit": limit, "period": period}}
 
     kv: dict[str, str] = {}
     for spec in _table_list(data, "kv_namespaces", source):
@@ -428,10 +478,12 @@ def _validate_extras(data: dict, source: str, taken: set[str]) -> dict:
         services[spec["binding"]] = svc
 
     return {"routes": tuple(routes), "crons": tuple(crons), "scheduled_handler": handler, "kv": kv, "r2": r2,
-            "producers": producers, "consumers": consumers, "services": services, "bindings": used - set(taken)}
+            "producers": producers, "consumers": consumers, "services": services, "ratelimits": ratelimits, "assets": assets, "workflows": workflows, "bindings": used - set(taken)}
 
 
 def _check_binding(binding: str, source: str) -> None:
+    if binding == "caches":
+        raise ManifestError(f"{source}: caches is reserved by the runtime")
     if not _BINDING.match(binding) or keyword.iskeyword(binding) or binding in _RESERVED_BINDINGS:
         raise ManifestError(f"{source}: invalid binding name {binding!r}")
     if binding.startswith("_"):

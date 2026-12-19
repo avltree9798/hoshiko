@@ -5,6 +5,9 @@ services:
   hoshiko:
     build: .
     image: hoshiko:latest
+    environment:
+      HOSHIKO_BASE_DOMAIN: ${HOSHIKO_BASE_DOMAIN:-localhost}
+      HOSHIKO_PUBLIC_URL: ${HOSHIKO_PUBLIC_URL:-}
     init: true                    # reaps worker processes if the supervisor is killed
     ports:
       - "8787:8787"

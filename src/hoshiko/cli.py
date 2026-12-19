@@ -59,8 +59,54 @@ def _print_ready(url: str) -> None:
 # ---------------------------------------------------------------- server commands
 
 
+def _routing_options() -> dict:
+    # Server configuration only: never load this file into application environments.
+    from ._supervisor import read_dev_vars
+    from ._routing import validate_base_domain, validate_public_url
+    values = read_dev_vars(Path.cwd() / ".env")
+    domain = validate_base_domain(os.environ.get("HOSHIKO_BASE_DOMAIN", values.get("HOSHIKO_BASE_DOMAIN", "localhost")))
+    public_url = os.environ.get("HOSHIKO_PUBLIC_URL", values.get("HOSHIKO_PUBLIC_URL")) or None
+    return {"base_domain": domain, "public_url": validate_public_url(public_url, domain)}
+
+
+def cmd_config(args) -> int:
+    from ._remote import RemoteError
+    from ._manifest import load_manifest, manifest_path
+    try:
+        project=Path(args.project).resolve()
+        local=load_manifest(project)
+        remote=_request(args,{"op":"configuration_get","app":args.app or local.name})
+        equal=local.to_dict()==remote["configuration"]
+        changes=[key for key in sorted(set(local.to_dict())|set(remote["configuration"])) if local.to_dict().get(key)!=remote["configuration"].get(key)]
+        if args.action=="diff":
+            result={"equal":equal,"version":remote["version"],"changed_sections":changes}
+            print(json.dumps(result,indent=2) if args.json else "Configuration is in sync." if equal else "Different sections: "+", ".join(changes))
+            return 0 if equal else 1
+        target=Path(args.output).resolve() if args.output else manifest_path(project)
+        if target.exists() and not args.force:
+            if target==manifest_path(project) and equal:
+                print("Configuration is already in sync.")
+                return 0
+            raise ValueError(f"{target} exists; use --force to replace it")
+        target.parent.mkdir(parents=True,exist_ok=True)
+        temp=target.with_name(target.name+".tmp")
+        temp.write_text(remote["toml"],encoding="utf-8")
+        os.replace(temp,target)
+        print(f"Pulled version {remote['version']} configuration to {target}")
+        return 0
+    except (OSError,ValueError,ManagementClientError,RemoteError) as exc:
+        print(f"hoshiko config: {exc}",file=sys.stderr)
+        return 2
+
+
 def cmd_dev(args) -> int:
     from ._supervisor import ServeOptions, run_supervisor
+    from ._manifest import ManifestError
+    try:
+        routing = _routing_options()
+    except (ValueError, ManifestError) as exc:
+        print(f"hoshiko: {exc}", file=sys.stderr)
+        return 2
 
     try:
         if not ipaddress.ip_address(args.host).is_loopback:
@@ -76,7 +122,7 @@ def cmd_dev(args) -> int:
         return 2
     data_dir = Path(args.data_dir) if args.data_dir else projects[0] / DEFAULT_DEV_DIR
     return run_supervisor(
-        ServeOptions(data_dir=data_dir, host=args.host, port=args.port, limits=_limits(args),
+        ServeOptions(data_dir=data_dir, **routing, host=args.host, port=args.port, limits=_limits(args),
                      dev_projects=projects, reload=not args.no_reload, on_ready=_print_ready)
     )
 
@@ -106,6 +152,12 @@ def _print_admin_ready(url: str) -> None:
 
 def cmd_serve(args) -> int:
     from ._supervisor import ServeOptions, run_supervisor
+    from ._manifest import ManifestError
+    try:
+        routing = _routing_options()
+    except (ValueError, ManifestError) as exc:
+        print(f"hoshiko: {exc}", file=sys.stderr)
+        return 2
 
     admin_host, admin_port, admin_ssl = None, 0, None
     if args.admin:
@@ -137,7 +189,7 @@ def cmd_serve(args) -> int:
             )
             return 2
     return run_supervisor(
-        ServeOptions(data_dir=Path(args.data_dir), host=args.host, port=args.port, limits=_limits(args),
+        ServeOptions(data_dir=Path(args.data_dir), **routing, host=args.host, port=args.port, limits=_limits(args),
                      python=args.python, on_ready=_print_ready, admin_host=admin_host, admin_port=admin_port,
                      admin_ssl=admin_ssl, admin_max_upload=args.admin_max_upload * 1024 * 1024,
                      on_admin_ready=_print_admin_ready)
@@ -561,10 +613,204 @@ def _remote_args(p: argparse.ArgumentParser) -> None:
     g.add_argument("--cacert", help="CA certificate that signs the remote server's (env: HOSHIKO_CACERT)")
 
 
+def cmd_resources(args) -> int:
+    action=args.action
+    fields={key:getattr(args,key) for key in ('id','kind','name','principal','mode','app','binding','version','cursor','limit','search') if hasattr(args,key) and getattr(args,key) is not None}
+    if action=='revoke': action='grant';fields['mode']=None
+    if action=='retire' and not args.yes:
+        print('hoshiko: pass --yes to retire this resource identity (stored data is retained)',file=sys.stderr)
+        return 2
+    request=dict(op='catalog_manage',action=action,**fields)
+    if action not in ('bind','detach'): return _mgmt(args,request)
+    import time
+    try:
+        result=_request(args,request);after=0;deadline=time.monotonic()+600
+        while True:
+            job=_request(args,{'op':'job_poll','id':result['job'],'after':after})
+            for line in job['messages']:print('  '+line,file=sys.stderr)
+            after=job['count']
+            if job['done']:
+                if not job['ok']:raise ManagementClientError(job.get('error') or 'binding deployment failed')
+                print(json.dumps(job['result'],indent=2));return 0
+            if time.monotonic()>deadline:raise ManagementClientError('deployment is still running; inspect job '+result['job'])
+            time.sleep(.25)
+    except ManagementClientError as exc:
+        print('hoshiko: '+str(exc),file=sys.stderr);return 1
+
+
+def cmd_releases(args) -> int:
+    fields={key:getattr(args,key) for key in ('app','id','name','notes','commit','request_key','expected_version','cursor','limit') if hasattr(args,key) and getattr(args,key) is not None}
+    if args.action=='create':fields['checks']=[dict(path=args.check_path,status=args.check_status)]
+    request=dict(op='release_manage',action=args.action,**fields)
+    if args.action in ('list','get','create'):return _mgmt(args,request)
+    import time
+    try:
+        result=_request(args,request);after=0;deadline=time.monotonic()+600
+        while True:
+            job=_request(args,dict(op='job_poll',id=result['job'],after=after))
+            for line in job['messages']:print('  '+line,file=sys.stderr)
+            after=job['count']
+            if job['done']:
+                if not job['ok']:raise ManagementClientError(job.get('error') or 'release operation failed')
+                print(json.dumps(job['result'],indent=2));return 0
+            if time.monotonic()>deadline:raise ManagementClientError('operation is still running; inspect release '+args.id)
+            time.sleep(.25)
+    except ManagementClientError as exc:
+        print('hoshiko: '+str(exc),file=sys.stderr);return 1
+
+
+def cmd_developer(args) -> int:
+    import time
+    keys=('id','snapshot_id','plan_id','name','target_app','source_release','expected_version','repository','branch','project_dir','enable_previews','require_tests','commit','pull_request','delivery_id','interval_hours','retain','confirmation','state','cursor','limit')
+    fields={key:getattr(args,key) for key in keys if hasattr(args,key) and getattr(args,key) is not None}
+    request=dict(op='developer_manage',app=args.app,feature=args.feature,action=args.action.replace('-','_'),**fields)
+    try:
+        if args.feature=='git' and args.action=='deliver' and 'expected_version' not in fields:
+            snapshot=_request(args,{'op':'status'})
+            request['expected_version']=next(app['version'] for app in snapshot['apps'] if app['name']==args.app)
+        result=_request(args,request)
+        if result.get('completed'):
+            if result.get('status')=='failed':raise ManagementClientError(result.get('error') or 'previous operation failed')
+            result=result.get('result') or result
+        elif result.get('job'):
+            after=0;deadline=time.monotonic()+1200
+            while True:
+                job=_request(args,dict(op='job_poll',id=result['job'],after=after))
+                for line in job['messages']:print('  '+line,file=sys.stderr)
+                after=job['count']
+                if job['done']:
+                    if not job['ok']:raise ManagementClientError(job.get('error') or 'operation failed')
+                    result=job['result'];break
+                if time.monotonic()>deadline:raise ManagementClientError('operation still running; inspect its job in the console')
+                time.sleep(.25)
+        if isinstance(result,dict) and 'content' in result:
+            if getattr(args,'output',None):
+                with Path(args.output).open('w' if args.force else 'x',encoding='utf-8') as stream:stream.write(result['content'])
+                print('Wrote '+args.output)
+            else:print(result['content'])
+        else:print(json.dumps(result,indent=2))
+        return 0
+    except (ManagementClientError,OSError,ValueError,StopIteration) as exc:
+        print('hoshiko: '+(str(exc) or 'application unavailable'),file=sys.stderr);return 1
+
+
+def cmd_test(args) -> int:
+    from ._testkit import run_project
+    try:
+        spec=json.loads(Path(args.spec).read_text()) if args.spec else None
+        result=run_project(args.project,spec);print(json.dumps(result,indent=2));return 1 if result['failed'] else 0
+    except (ValueError,OSError,RuntimeError) as exc:
+        print('hoshiko: '+str(exc),file=sys.stderr);return 1
+
+
+def cmd_tooling(args) -> int:
+    from ._tooling import artifact
+    from ._manifest import load_manifest
+    try:
+        manifest=load_manifest(Path(args.project)) if args.kind=='bindings' else None
+        result=artifact(args.kind,manifest,args.shell if args.kind=='completion' else args.language)
+        if args.output=='-':print(result['content']);return 0
+        target=Path(args.output)
+        with target.open('w' if args.force else 'x',encoding='utf-8') as stream:stream.write(result['content'])
+        print('Wrote '+str(target));return 0
+    except (ValueError,OSError) as exc:
+        print('hoshiko: '+str(exc),file=sys.stderr);return 1
+
+
+def cmd_mcp(args) -> int:
+    from ._mcp import serve
+    return serve(lambda request:_request(args,request),args.allow_writes)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hoshiko", description="Hoshiko: run hoshi (Python apps) with SQLite-backed kura on native CPython")
     p.add_argument("--version", action="version", version=f"hoshiko {__version__}")
     sub = p.add_subparsers(dest="command", required=True)
+
+    for command,feature,actions in (
+        ('ci','git',('list','get','configure','disconnect','deliver','workflow')),
+        ('environments','environments',('list','get','set','remove','plan','build','verify','promote')),
+        ('snapshots','snapshots',('list','get','create','delete','schedule','restore-copy','prepare-restore','restore')),
+        ('traces','traces',('list','get')),('errors','errors',('list','get','resolve','reopen'))):
+        group=sub.add_parser(command,help=command+' developer operations')
+        operations=group.add_subparsers(dest='action',required=True)
+        for action in actions:
+            parser=operations.add_parser(action);parser.add_argument('--app',required=feature!='snapshots');parser.add_argument('--data-dir',default='.hoshiko');_remote_args(parser)
+            parser.set_defaults(func=cmd_developer,feature=feature)
+            if feature=='git':
+                if action=='get':parser.add_argument('--id',required=True)
+                if action=='configure':
+                    parser.add_argument('--repository',required=True);parser.add_argument('--branch',default='main');parser.add_argument('--project-dir',default='.')
+                    parser.add_argument('--enable-previews',action='store_true');parser.add_argument('--require-tests',action='store_true')
+                if action=='deliver':
+                    parser.add_argument('--commit',required=True);parser.add_argument('--branch');parser.add_argument('--pull-request',type=int);parser.add_argument('--delivery-id');parser.add_argument('--expected-version',type=int)
+                if action=='workflow':parser.add_argument('--output');parser.add_argument('--force',action='store_true')
+            elif feature=='environments':
+                if action in ('get','build','verify','promote'):parser.add_argument('--id',required=True)
+                if action in ('set','remove','plan'):parser.add_argument('--name',required=True)
+                if action=='set':parser.add_argument('--target-app',required=True)
+                if action=='plan':parser.add_argument('--source-release',required=True)
+                if action in ('plan','promote'):parser.add_argument('--expected-version',required=True,type=int)
+            elif feature=='snapshots':
+                if action in ('list','create','schedule'):parser.add_argument('--id',required=True)
+                if action in ('get','delete','restore-copy','prepare-restore'):parser.add_argument('--snapshot-id',required=True)
+                if action=='restore-copy':parser.add_argument('--name',required=True)
+                if action=='restore':parser.add_argument('--plan-id',required=True);parser.add_argument('--confirmation',required=True)
+                if action=='schedule':parser.add_argument('--interval-hours',type=int);parser.add_argument('--retain',type=int,default=7)
+            else:
+                if action!='list':parser.add_argument('--id',required=True)
+                if feature=='errors' and action=='list':parser.add_argument('--state',choices=('open','resolved','all'),default='open')
+                if action=='list':parser.add_argument('--limit',type=int,default=50);parser.add_argument('--cursor')
+
+    tests=sub.add_parser('test',help='run HTTP assertions and seeded resources in a disposable runtime')
+    tests.add_argument('project',nargs='?',default='.');tests.add_argument('--spec');tests.set_defaults(func=cmd_test)
+
+    tooling=sub.add_parser('tooling',help='generate API contracts, typed clients, binding stubs and completions')
+    tooling.add_argument('kind',choices=('openapi','client','bindings','completion'))
+    tooling.add_argument('--language',choices=('python','typescript'),default='python')
+    tooling.add_argument('--shell',choices=('bash','zsh'),default='bash');tooling.add_argument('--project',default='.')
+    tooling.add_argument('--output',default='-');tooling.add_argument('--force',action='store_true');tooling.set_defaults(func=cmd_tooling)
+
+    mcp=sub.add_parser('mcp',help='MCP stdio server (read-only unless --allow-writes)')
+    mcp.add_argument('--data-dir',default='.hoshiko');_remote_args(mcp)
+    mcp.add_argument('--allow-writes',action='store_true');mcp.set_defaults(func=cmd_mcp)
+
+    releases=sub.add_parser('releases',help='named application builds, readiness checks, promotion and rollback')
+    release_sub=releases.add_subparsers(dest='action',required=True)
+    for action in ('list','get','create','build','verify','promote','rollback'):
+        r=release_sub.add_parser(action)
+        r.add_argument('--app',required=True);r.add_argument('--data-dir',default='.hoshiko');_remote_args(r)
+        if action=='list':r.add_argument('--limit',type=int,default=30);r.add_argument('--cursor')
+        elif action=='create':
+            r.add_argument('--name',required=True);r.add_argument('--notes',default='');r.add_argument('--commit',default='')
+            r.add_argument('--request-key');r.add_argument('--check-path',default='/health');r.add_argument('--check-status',type=int,default=200)
+        else:r.add_argument('id')
+        if action in ('promote','rollback'):r.add_argument('--expected-version',type=int,required=True)
+        r.set_defaults(func=cmd_releases)
+
+    resources=sub.add_parser('resources',help='independent databases, buckets, KV stores and queues')
+    resource_sub=resources.add_subparsers(dest='action',required=True)
+    for action in ('list','create','get','rename','grant','revoke','retire','bind','detach','migration_owner'):
+        r=resource_sub.add_parser(action)
+        r.add_argument('--data-dir',default='.hoshiko')
+        _remote_args(r)
+        if action=='list':
+            r.add_argument('--kind',choices=('database','bucket','store','queue'))
+            r.add_argument('--limit',type=int,default=100);r.add_argument('--cursor');r.add_argument('--search',default='')
+        elif action=='create':
+            r.add_argument('kind',choices=('database','bucket','store','queue'));r.add_argument('name')
+        else:
+            r.add_argument('id')
+            if action=='rename': r.add_argument('name')
+            if action in ('grant','revoke'):
+                r.add_argument('principal')
+                if action=='grant': r.add_argument('mode',choices=('read','write','attach','admin'))
+            if action=='retire': r.add_argument('--yes',action='store_true')
+            if action in ('bind','detach','migration_owner'): r.add_argument('--app',required=True)
+            if action in ('bind','detach'):
+                r.add_argument('--binding',required=True);r.add_argument('--version',required=True,type=int)
+                if action=='bind': r.add_argument('--mode',choices=('read','write'),default='write')
+        r.set_defaults(func=cmd_resources)
 
     new = sub.add_parser("new", help="create a project (a Kitsune application by default)")
     new.add_argument("name")
@@ -572,6 +818,19 @@ def build_parser() -> argparse.ArgumentParser:
                      help="kitsune: a full Kitsune web application; minimal: a fetch handler and a kura")
     new.add_argument("--directory", help="parent directory (default: the current directory)")
     new.set_defaults(func=cmd_new)
+
+    configuration=sub.add_parser("config",help="pull or compare deployed configuration")
+    configuration_sub=configuration.add_subparsers(dest="action",required=True)
+    for action in ("pull","diff"):
+        parser=configuration_sub.add_parser(action)
+        parser.add_argument("--project",default=".")
+        parser.add_argument("--app")
+        parser.add_argument("--data-dir",default=".hoshiko")
+        parser.add_argument("--json",action="store_true")
+        parser.add_argument("--output")
+        parser.add_argument("--force",action="store_true")
+        _remote_args(parser)
+        parser.set_defaults(func=cmd_config)
 
     dev = sub.add_parser("dev", help="serve local projects on loopback, reloading on changes")
     dev.add_argument("project", nargs="*", help="project directories (default: the current directory)")

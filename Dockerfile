@@ -14,12 +14,15 @@
 # Applications are not baked into the image: each `hoshiko deploy` builds its own virtual
 # environment (from the app's requirements.lock) inside /data, so apps can be added and
 # upgraded without rebuilding or restarting the container.
-FROM python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+FROM python:3.13-slim@sha256:cf20bb3fefbf62d66eeab943c46dedc1f9258a34420d874a52e6316667b50d2d
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/hoshiko
 COPY requirements-server.lock ./

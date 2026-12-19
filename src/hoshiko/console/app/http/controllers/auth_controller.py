@@ -120,9 +120,17 @@ class AuthController(Controller):
             target = f"/register?invite={request.input('invite')}"
             return redirect(target).with_errors({"email": ["An account with this email already exists."]}) \
                 .with_input({"name": data["name"]})
+        now = datetime.now(timezone.utc)
+        # Claim the one-time invite atomically so two concurrent sign-ups cannot both use it.
+        claim = await get_env().DB.prepare(
+            "UPDATE invites SET used_at = ?, updated_at = ? WHERE id = ? AND used_at IS NULL"
+        ).bind(now.isoformat(), now.isoformat(), invite.id).run()
+        if claim.changes != 1:
+            return redirect("/register").with_errors(
+                {"email": ["Sign-up needs a valid invite link from someone on this server."]})
         user = await User.create({"name": data["name"].strip(), "email": email,
                                   "password": Hash.make(data["password"]), "role": "member"})
-        invite.used_at = datetime.now(timezone.utc)
+        invite.used_at = now
         invite.used_by = user.id
         await invite.save()
         await Auth.login(user)

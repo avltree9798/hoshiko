@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from . import _protocol as proto
-from ._child import CONFIG_ENV
+from ._child import FDS_ENV
 from ._log import event
 
 log = logging.getLogger("hoshiko.supervisor")
@@ -147,7 +147,7 @@ async def spawn(
     os.set_inheritable(liveness.read_fd, True)
     cfg = dict(config, sock_fd=child_fd, liveness_fd=liveness.read_fd)
     env = dict(os.environ)
-    env[CONFIG_ENV] = json.dumps(cfg)
+    env[FDS_ENV] = json.dumps({"sock_fd": child_fd, "liveness_fd": liveness.read_fd})
     env["PYTHONPATH"] = str(runtime)
     env.pop("PYTHONHOME", None)
     env["PYTHONUNBUFFERED"] = "1"
@@ -176,6 +176,8 @@ async def spawn(
         child_sock.close()
     reader, writer = await asyncio.open_connection(sock=parent_sock, limit=proto.MAX_HEADER)
     child = Child(role, proc, reader, writer)
+    proto.write_frame(writer, {"t": "config"}, json.dumps(cfg).encode())
+    await writer.drain()
     try:
         frame = await asyncio.wait_for(proto.read_frame(reader), ready_timeout)
     except (asyncio.TimeoutError, proto.ProtocolError) as exc:

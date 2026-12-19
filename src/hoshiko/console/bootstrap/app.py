@@ -1,6 +1,8 @@
 from pathlib import Path
 
 from kitsune.foundation import Application
+from kitsune.http.middleware import TrimStrings, ConvertEmptyStringsToNull
+from app.http.middleware.preserve_api_values import NormalizeForms
 
 from bootstrap.providers import PROVIDERS
 
@@ -11,7 +13,7 @@ app = (
         web="routes/web.py",
         health="/up",
     )
-    .with_middleware(lambda middleware: None)
+    .with_middleware(lambda middleware: middleware.remove(TrimStrings, ConvertEmptyStringsToNull).append(NormalizeForms))
     .with_exceptions(lambda exceptions: None)
     .create()
 )

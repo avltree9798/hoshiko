@@ -331,6 +331,10 @@ class ControlDB:
             )
             return app_id
 
+    def find_application(self, name: str) -> str | None:
+        row = self.conn.execute("SELECT app_id FROM applications WHERE name=?", (name,)).fetchone()
+        return row[0] if row else None
+
     def applications(self) -> list[tuple[str, str]]:
         return [tuple(r) for r in self.conn.execute("SELECT app_id, name FROM applications ORDER BY created_at")]
 

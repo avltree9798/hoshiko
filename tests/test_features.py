@@ -285,3 +285,26 @@ def test_gateway_example(tmp_path):
             writer.close()
 
         asyncio.run(ws())
+
+
+def test_rate_limit_binding(server):
+    assert [server.get("/limited", headers=FEATURES).status for _ in range(3)] == [200, 200, 429]
+    bindings = next(a for a in server.status()["apps"] if a["name"] == "features")["bindings"]
+    assert bindings["ratelimits"]["LIMITER"]["simple"]["limit"] == 2
+
+
+def test_generated_routes_with_configured_base_domain(apps):
+    import re
+    for name in ("features", "backend"):
+        manifest = apps / name / "hoshi.toml"
+        manifest.write_text(re.sub(r"^routes\s*=.*\n", "", manifest.read_text(), flags=re.MULTILINE))
+    with DevServer(apps / "features", apps / "backend", data_dir=apps / "routing-data",
+                   env=hoshiko_env({"HOSHIKO_BASE_DOMAIN": "apps.example.com",
+                                    "HOSHIKO_PUBLIC_URL": "https://apps.example.com"}), http_workers=2) as server:
+        assert server.get("/", headers={"host": "features.apps.example.com"}).text() == "hello v1"
+        assert server.get("/", headers={"host": "backend.apps.example.com"}).text() == "backend / from=-"
+        assert server.get("/", headers={"host": "unknown.apps.example.com"}).status == 404
+        descriptions = {app["name"]: app for app in server.status()["apps"]}
+        assert descriptions["features"]["default_url"] == "https://features.apps.example.com"
+        assert [server.get("/limited", headers={"host": "features.apps.example.com"}).status
+                for _ in range(3)] == [200, 200, 429]

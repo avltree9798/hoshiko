@@ -109,6 +109,16 @@ def test_owner_signs_up_then_invites(servers, tmp_path, monkeypatch):
                                     headers={"x-csrf-token": token, "accept": "application/json"})
     assert status == 200 and json.loads(body)["url"].startswith("/upload/")
 
+    # Concurrent API reads must not race while saving the same session cookie.
+    from concurrent.futures import ThreadPoolExecutor
+    cookies = dict(owner.cookies)
+    def parallel_status(_):
+        client = Browser(s.admin_url)
+        client.cookies = dict(cookies)
+        return client.request("GET", "/console/api/status", headers={"accept": "application/json"})[0]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        assert list(pool.map(parallel_status, range(24))) == [200] * 24
+
     # A second sign-up needs an invite.
     stranger = Browser(s.admin_url)
     status, _, page = stranger.request("GET", "/register")
@@ -130,6 +140,8 @@ def test_owner_signs_up_then_invites(servers, tmp_path, monkeypatch):
     assert "grace@example.com" in team and "Grace" in team
     assert "not valid" in Browser(s.admin_url).request("GET", link)[2]  # used once
 
+    assert grace.submit('/team', '/team/invites', {'note':'unauthorized'})[0] == 403
+    assert grace.submit('/team', '/team/members/1/access', {'application':'*','capability':'*'})[0] == 403
     # Personal API tokens work with the CLI's --remote API.
     grace.submit("/tokens", "/tokens", {"label": "laptop"})
     api_token = re.search(r"(hsk_[\w-]+)", grace.request("GET", "/tokens")[2]).group(1)
@@ -137,6 +149,16 @@ def test_owner_signs_up_then_invites(servers, tmp_path, monkeypatch):
     conn.request("GET", "/api/status", headers={"authorization": f"Bearer {api_token}"})
     assert conn.getresponse().status == 200
     conn.close()
+
+    from hoshiko.cli import management_request
+    tokens = management_request(tmp_path/'data', {'op':'token_list'})['tokens']
+    personal = next(t for t in tokens if t['name']=='u2.laptop')
+    assert personal['policy'] == {'*':['read']}
+
+    assert owner.submit('/team','/team/members/2/access',{'application':'*','capability':'none'})[0] == 302
+    assert management_request(tmp_path/'data', {'op':'token_list'})['tokens'] == []
+    member_status = json.loads(grace.request('GET','/console/api/status',headers={'accept':'application/json'})[2])
+    assert not member_status['is_admin']
 
     # Wrong passwords are refused, then throttled.
     intruder = Browser(s.admin_url)
@@ -150,3 +172,76 @@ def test_owner_signs_up_then_invites(servers, tmp_path, monkeypatch):
     # Signing out ends the session.
     owner.submit("/team", "/logout", {})
     assert owner.request("GET", "/")[0] == 302
+
+
+def test_environment_and_configuration_api(servers, tmp_path):
+    from conftest import EXAMPLES
+    s = _console(servers, tmp_path)
+    browser = Browser(s.admin_url)
+    data = tmp_path / "data"
+    code = run_cli("console-setup", "--data-dir", str(data)).stdout.strip()
+    browser.submit("/register", "/register", {"name":"Tester", "email":"test@example.test",
+                   "password":"console test 123", "password_confirmation":"console test 123", "setup_code":code})
+    assert run_cli("deploy", str(EXAMPLES / "counter"), "--data-dir", str(data), "--no-index").returncode == 0
+    csrf = browser.csrf("/")
+    headers = {"x-csrf-token":csrf, "accept":"application/json"}
+    def api(method, path, body=None):
+        status, _, response = browser.request(method, "/console/api" + path, json_body=body, headers=headers)
+        return status, json.loads(response)
+    status, result = api('POST','/platform/playground',{'payload':{'app':'counter-service','path':'/','method':'GET','body_base64':''}})
+    assert status == 200, result
+    fields = {"app":"counter-service", "name":"TOKEN", "value":"do-not-export-this"}
+    assert browser.request("PUT", "/console/api/secrets", json_body=fields)[0] == 419
+    assert api("PUT", "/secrets", fields)[0] == 200
+    assert api("GET", "/secrets?app=counter-service")[1]["secrets"] == ["TOKEN"]
+    status, snapshot = api("GET", "/configuration?app=counter-service")
+    assert status == 200 and "do-not-export-this" not in json.dumps(snapshot)
+    snapshot["configuration"]["kv_namespaces"] = [{"binding":"BINARY","id":"browser-binary"}]
+    snapshot["configuration"]["vars"].update(ORIGIN="https://example.test", EMPTY="", SPACED="  keep whitespace  ")
+    status, result = api("POST", "/configuration", {"app":"counter-service", "version":snapshot["version"], "configuration":snapshot["configuration"]})
+    assert status == 200, result
+    def done():
+        result2 = api("GET", "/jobs/" + result["job"])[1]
+        return result2 if result2["done"] else None
+    assert wait_for(done, timeout=60)["ok"]
+    assert api("GET", "/configuration?app=counter-service")[1]["configuration"]["vars"]["ORIGIN"] == "https://example.test"
+    import base64
+    binary=base64.b64encode(b'\xff'*(1024*1024)).decode()
+    payload={'app':'counter-service','kind':'store','binding':'BINARY','args':{'key':'large'},'body_base64':binary,'action':'put'}
+    status, result = api('POST','/platform/resources',{'payload':payload})
+    assert status == 200, result
+    status, result = api('POST','/platform/resources',{'payload':{'app':'counter-service','kind':'store','binding':'BINARY','args':{'key':'large'},'action':'get'}})
+    assert status == 200 and result['body_base64'] == binary
+    saved = api('GET','/configuration?app=counter-service')[1]['configuration']['vars']
+    assert saved['EMPTY'] == '' and saved['SPACED'] == '  keep whitespace  '
+    assert api("DELETE", "/secrets?app=counter-service&name=TOKEN")[0] == 200
+    assert api("GET", "/metrics?app=counter-service&window=1h")[0] == 200
+    assert api("GET", "/metrics?app=counter-service&version=bad")[0] == 400
+
+
+def test_invite_can_only_be_claimed_once_under_concurrency(servers, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    s = _console(servers, tmp_path)
+    data = tmp_path / "data"
+    owner = Browser(s.admin_url)
+    code = run_cli("console-setup", "--data-dir", str(data)).stdout.strip()
+    status, headers, _ = owner.submit("/register", "/register", {
+        "name": "Owner", "email": "owner@example.com", "password": "owner pass 123",
+        "password_confirmation": "owner pass 123", "setup_code": code})
+    assert status == 302 and headers["location"].endswith("/"), headers
+    assert owner.submit("/team", "/team/invites", {"note": "shared"})[0] == 302
+    link = re.search(r"(/register\?invite=[\w-]+)", owner.request("GET", "/team")[2]).group(1)
+    invite = link.split("=", 1)[1]
+
+    def register(i):
+        browser = Browser(s.admin_url)
+        return browser.submit(link, "/register", {
+            "invite": invite, "name": f"User {i}", "email": f"user{i}@example.com",
+            "password": "another pass 2", "password_confirmation": "another pass 2"})
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(register, range(2)))
+    team = owner.request("GET", "/team")[2]
+    registered = [i for i in range(2) if f"user{i}@example.com" in team]
+    assert len(registered) == 1, (results, team)

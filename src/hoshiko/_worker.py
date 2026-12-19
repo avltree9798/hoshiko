@@ -14,10 +14,10 @@ import traceback
 
 from . import _protocol as proto
 from ._asgi import AsgiAdapter
-from ._bindings import Database, Env, KVNamespace, ObjectNamespace, Queue, R2Bucket, Service, decode_message
+from ._bindings import Database, Env, KVNamespace, ObjectNamespace, Queue, R2Bucket, RateLimiter, Service, decode_message
 from ._events import ExecutionContext, MessageBatch, ScheduledEvent, call_handler
 from ._env import set_env
-from ._child import ignore_interrupts, import_target, load_config, prepare_source, setup_logging, watch_liveness
+from ._child import ignore_interrupts, import_target, load_fds, prepare_source, read_config, setup_logging, watch_liveness
 from ._limits import Limits
 from ._log import event
 from ._sdk import DeliveryError, Request, Response, WebSocketResponse
@@ -53,6 +53,17 @@ class Worker:
             bindings[spec["binding"]] = Queue(spec["binding"], self)
         for spec in manifest.get("services", []):
             bindings[spec["binding"]] = Service(spec["binding"], spec["service"], self)
+        for spec in manifest.get("ratelimits", []):
+            bindings[spec["binding"]] = RateLimiter(spec["binding"], self)
+        from ._workflows import WorkflowBinding
+        for binding in manifest.get("workflows",{}): bindings[binding]=WorkflowBinding(binding,self)
+        from ._cache import CacheStorage
+        from ._assets import AssetBinding
+        bindings["caches"] = CacheStorage(self)
+        self.assets = AssetBinding(config["source_dir"],manifest["assets"],self.limits.max_response_body) if manifest.get("assets") else None
+        self.assets_first = not manifest.get("assets",{}).get("worker_first",False)
+        if self.assets and manifest["assets"].get("binding"):
+            bindings[manifest["assets"]["binding"]] = self.assets
         bindings.update(manifest.get("vars", {}))
         bindings.update(config.get("secrets", {}))
         self.env = Env(bindings)
@@ -82,6 +93,10 @@ class Worker:
         for consumer in manifest.get("queues", {}).get("consumers", []):
             self.queue_handlers[consumer["queue"]] = self._handler(
                 consumer.get("handler"), module, "queue", f"the consumer of queue {consumer['queue']!r}")
+        from ._workflows import Workflow
+        for spec in manifest.get("workflows",{}).values():
+            cls=import_target(spec['class'])
+            if not isinstance(cls,type) or not issubclass(cls,Workflow): raise TypeError('workflow classes must extend hoshiko.Workflow')
         # Import object classes too, so import errors surface before activation.
         for spec in self.cfg["manifest"]["durable_objects"].values():
             import_target(spec["class"])
@@ -104,7 +119,9 @@ class Worker:
     async def _call(self, header: dict, body: bytes = b"") -> tuple[dict, bytes]:
         call_id = f"c{next(self.ids)}"
         header["id"] = call_id
-        header["request_id"] = self._request_id()
+        from ._trace_context import TRACE,REQUEST
+        header["request_id"] = self._request_id() or REQUEST.get()
+        header["trace"] = TRACE.get()
         fut = asyncio.get_running_loop().create_future()
         self.pending[call_id] = fut
         try:
@@ -139,6 +156,8 @@ class Worker:
     async def handle_task(self, h: dict, body: bytes) -> None:
         task = asyncio.current_task()
         task.hoshiko_request_id = h.get("request_id")
+        from ._trace_context import TRACE,APP,REQUEST,VERSION
+        TRACE.set(h.get("trace"));APP.set(self.cfg["manifest"]["name"]);REQUEST.set(h.get("request_id"));VERSION.set(self.cfg.get("version"))
         result: dict = {"t": "task_result", "id": h["id"], "outcome": "ok"}
         try:
             if h["kind"] == "scheduled":
@@ -146,6 +165,9 @@ class Worker:
                     raise TypeError("this deployment has no scheduled() handler")
                 await call_handler(self.scheduled_handler, ScheduledEvent(h["cron"], h["scheduled_time"]),
                                    self.env, self.ctx)
+            elif h["kind"] == "workflow":
+                from ._workflows import execute_workflow
+                await execute_workflow(self,h)
             elif h["kind"] == "queue":
                 handler = self.queue_handlers.get(h["queue"])
                 if handler is None:
@@ -176,9 +198,16 @@ class Worker:
     # ------------------------------------------------------------ requests
 
     async def _respond(self, h: dict, request: Request) -> Response:
+        if self.assets and self.assets_first and request.method in ("GET","HEAD"):
+            asset=await self.assets.fetch(request)
+            if asset.status!=404: return asset
         if self.asgi is not None:
-            return await self.asgi(request, self.env, h["request_id"])
-        return await self.entry(request, self.env)
+            response=await self.asgi(request, self.env, h["request_id"])
+        else:
+            response=await self.entry(request, self.env)
+        if self.assets and not self.assets_first and response.status==404:
+            return await self.assets.fetch(request)
+        return response
 
     async def _send(self, header: dict, body: bytes = b"") -> None:
         proto.write_frame(self.writer, header, body)
@@ -187,6 +216,8 @@ class Worker:
     async def handle_http(self, h: dict, body: bytes) -> None:
         task = asyncio.current_task()
         task.hoshiko_request_id = h["request_id"]
+        from ._trace_context import TRACE,APP,REQUEST,VERSION
+        TRACE.set(h.get("trace"));APP.set(self.cfg["manifest"]["name"]);REQUEST.set(h.get("request_id"));VERSION.set(self.cfg.get("version"))
         try:
             request = proto.request_from_wire(h["request"], body)
             response = await self._respond(h, request)
@@ -259,6 +290,8 @@ class Worker:
     async def handle_ws(self, h: dict) -> None:
         task = asyncio.current_task()
         task.hoshiko_request_id = h["request_id"]
+        from ._trace_context import TRACE,APP,REQUEST,VERSION
+        TRACE.set(h.get("trace"));APP.set(self.cfg["manifest"]["name"]);REQUEST.set(h.get("request_id"));VERSION.set(self.cfg.get("version"))
         call_id = h["id"]
         request = proto.request_from_wire(h["request"], b"")
 
@@ -362,11 +395,12 @@ class Worker:
 
 def main() -> None:
     global log
-    config = load_config()
+    fds = load_fds()
+    sock = socket.socket(fileno=fds["sock_fd"])
+    config = read_config(sock)
     log = setup_logging("http")
     ignore_interrupts()
-    watch_liveness(config["liveness_fd"], log)
-    sock = socket.socket(fileno=config["sock_fd"])
+    watch_liveness(fds["liveness_fd"], log)
     prepare_source(config["source_dir"])
     worker = Worker(config)
     try:

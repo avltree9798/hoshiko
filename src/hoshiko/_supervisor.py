@@ -25,6 +25,8 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from . import _protocol as proto
+from ._metrics import MetricsStore
+from ._routing import default_host, default_url, validate_base_domain, validate_public_url
 from ._build import (
     LOCK_NAME,
     BuildError,
@@ -135,6 +137,11 @@ class Deployment:
     # ------------------------------------------------------------ lifecycle
 
     def _config(self, role: str) -> dict:
+        limits=self.sup.limits.to_dict()
+        if self.manifest.name==CONSOLE_APP:
+            # Bounded JSON/base64 management envelopes need room beyond the raw application body limit.
+            limits.update(max_request_body=max(limits['max_request_body'],4*1024*1024),
+                          max_response_body=max(limits['max_response_body'],4*1024*1024))
         return {
             "role": role,
             "data_dir": str(self.sup.data.root),
@@ -142,7 +149,7 @@ class Deployment:
             "version": self.version,
             "source_dir": str(self.source_dir),
             "manifest": self.manifest.to_dict(),
-            "limits": self.sup.limits.to_dict(),
+            "limits": limits,
             "secrets": self.secrets,
         }
 
@@ -155,10 +162,6 @@ class Deployment:
             "HOSHIKO_VERSION": str(self.version),
             "HOSHIKO_DEPLOYMENT_KIND": self.kind,
         }
-        if self.manifest.name == CONSOLE_APP:
-            # The dashboard's own settings go into its process environment too, so they hold even if the
-            # framework cannot see the hoshi's env, and override anything inherited from the server's shell.
-            env.update({k: v for k, v in self.secrets.items() if k in (SOCKET_VAR, "APP_KEY", "SESSION_SECURE_COOKIE")})
         if self.kind == "dev" and os.environ.get("PYTHONPATH"):
             # `hoshiko dev` runs with the developer's interpreter, so source checkouts on
             # PYTHONPATH stay importable (after the runtime, which spawn() puts first).
@@ -259,19 +262,33 @@ class Deployment:
             if session is not None:
                 session.on_worker_frame(h, body)
         elif kind == "object_call":
-            self._track(self._object_call(slot, h, body))
+            self._track(self._traced_binding('kura',slot,h,lambda fields:self._object_call(slot,fields,body)))
         elif kind == "db_call":
-            self._track(self._db_call(slot, h))
+            self._track(self._traced_binding('database',slot,h,lambda fields:self._db_call(slot,fields)))
         elif kind == "task_result":
             fut = slot.pending.pop(h["id"], None)
             if fut is not None and not fut.done():
                 fut.set_result((h, body))
         elif kind == "res_call":
-            self._track(self._res_call(slot, h, body))
+            self._track(self._traced_binding(h.get('kind','resource'),slot,h,lambda fields:self._res_call(slot,fields,body)))
         elif kind == "service_call":
-            self._track(self._service_call(slot, h, body))
+            self._track(self._traced_binding('service',slot,h,lambda fields:self._service_call(slot,fields,body)))
+
+    async def _traced_binding(self,kind,slot,header,work):
+        rid=header.get('request_id')
+        span=self.sup.observability.start(self.manifest.name,self.version,kind,str(header.get('op','fetch'))+' '+str(header.get('binding','')),parent=header.get('trace') or self.sup.observability.context(rid),request_id=rid)
+        calls=getattr(self,'_trace_calls',None)
+        if calls is None:self._trace_calls={};calls=self._trace_calls
+        key=(slot.child.pid,header['id']);calls[key]=span
+        try:await work(dict(header,trace=span))
+        except BaseException:self.sup.observability.finish(span,'error');raise
+        finally:
+            calls.pop(key,None)
+            if span['ended_at'] is None:self.sup.observability.finish(span,'ok')
 
     async def _reply(self, slot: WorkerSlot, call_id: str, meta: dict, body: bytes = b"") -> None:
+        span=getattr(self,'_trace_calls',{}).get((slot.child.pid,call_id))
+        if span:self.sup.observability.finish(span,(meta.get('response') or {}).get('status',meta.get('outcome','ok')))
         if not slot.child.alive:
             return
         try:
@@ -324,11 +341,13 @@ class Deployment:
         if spec is None:
             await self._reply(slot, h["id"], {"outcome": "rejected", "error": "unknown database binding", "request_id": rid})
             return
+        location=self.sup.resource_location(self,"database",spec.database_id)
         meta, body = await self.sup.dbservice.call(
             {
                 "t": "query",
-                "app_id": self.app_id,
-                "database_id": spec.database_id,
+                "app_id": location["storage_app"],
+                "database_id": location["storage_key"],
+                "read_only": not self.sup.catalog.allowed(location["id"],"app:"+self.manifest.name,"write"),
                 "op": h["op"],
                 "statements": h["statements"],
             }
@@ -340,15 +359,42 @@ class Deployment:
     async def _res_call(self, slot: WorkerSlot, h: dict, body: bytes) -> None:
         kind = h.get("kind")
         m = self.manifest
-        targets = {"kv": m.kv_namespaces, "r2": m.r2_buckets, "queue": m.queue_producers}.get(kind, {})
+        targets = {"kv": m.kv_namespaces, "r2": m.r2_buckets, "queue": m.queue_producers,
+                   "ratelimit": m.ratelimits}.get(kind, {})
+        if kind == "workflow":
+            binding=h.get("binding")
+            if binding not in m.workflows:
+                await self._reply(slot,h['id'],{'outcome':'error','error':'unknown workflow binding'})
+                return
+            try:
+                args=dict(h.get('args') or {},version=self.version)
+                meta,data=await self.sup.workflow_store.run(self.sup.workflow_store.namespace(self.app_id,binding,m.workflows[binding]),h['op'],args,body)
+                if h['op']=='create':self.sup.observability.link('workflow',self.sup.workflow_store.namespace(self.app_id,binding,m.workflows[binding])+':'+str(args.get('id')),h.get('trace'))
+                await self._reply(slot,h['id'],dict(meta,outcome='ok'),data)
+            except (ValueError,TypeError) as exc:
+                await self._reply(slot,h['id'],{'outcome':'error','error':str(exc)})
+            return
         target = targets.get(h.get("binding"))
+        if kind == "cache":
+            from ._cache import CacheStorage
+            name=h.get("binding")
+            if isinstance(name,str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}",name):
+                target=f"{self.app_id}:{name}"
         rid = h.get("request_id")
         if target is None:
             await self._reply(slot, h["id"], {"outcome": "error", "error": f"unknown {kind} binding",
                                               "request_id": rid})
             return
         try:
-            meta, data = await self.sup.resources.run(kind, h["op"], target, h.get("args") or {}, body)
+            args = h.get("args") or {}
+            if kind == "ratelimit":
+                # Policy comes from the deployed manifest, never from the child process.
+                args = {"key": args.get("key"), **target["simple"]}
+                target = f"{self.app_id}:{target['namespace_id']}"
+            if kind in ('kv','r2','queue'):
+                operation='read' if h['op'] in ('get','list','head') else 'write'
+                target=self.sup.resource_location(self,{'kv':'store','r2':'bucket','queue':'queue'}[kind],target,operation)['storage_key']
+            meta, data = await self.sup.resources.run(kind, h["op"], target, args, body)
         except ResourceError as exc:
             await self._reply(slot, h["id"], {"outcome": "error", "error": str(exc), "request_id": rid})
             return
@@ -358,6 +404,8 @@ class Deployment:
                                               "request_id": rid})
             return
         if kind == "queue":
+            if h['op']=='send':
+                for message_id in meta.get('ids',[]):self.sup.observability.link('queue',message_id,h.get('trace'))
             self.sup.queue_wakeup.set()
         await self._reply(slot, h["id"], dict(meta, outcome="ok", request_id=rid), data)
 
@@ -376,14 +424,29 @@ class Deployment:
         if error is not None:
             await self._reply(slot, h["id"], {"outcome": "error", "error": error, "request_id": rid})
             return
-        meta, rbody = await self.sup.forward(target, rid, h["request"], body, collect=True)
+        meta, rbody = await self.sup.forward(target, rid, dict(h["request"],_trace=h.get("trace")), body, collect=True)
         if meta.get("outcome") in ("worker_exit", "unavailable", "stream_error"):
             await self._reply(slot, h["id"], {"outcome": "error", "error": f"service {name!r} is unavailable",
                                               "request_id": rid})
             return
         await self._reply(slot, h["id"], {"outcome": "ok", "response": meta["response"], "request_id": rid}, rbody)
 
-    async def run_task(self, header: dict, body: bytes = b"", timeout: float | None = None) -> dict:
+    async def run_task(self,header:dict,body:bytes=b'',timeout:float|None=None)->dict:
+        header=dict(header);rid=header.get('request_id') or uuid.uuid4().hex;header['request_id']=rid
+        parents=[];parent=header.get('trace')
+        if header.get('kind')=='queue':
+            parents=[p for message in header.get('messages',[]) if (p:=self.sup.observability.parent('queue',message['id']))]
+            parent=parents[0] if parents else parent
+        if header.get('kind')=='workflow':
+            namespace=self.sup.workflow_store.namespace(self.app_id,header['binding'],self.manifest.workflows[header['binding']])
+            parent=self.sup.observability.parent('workflow',namespace+':'+header['run_id']) or parent
+        span=self.sup.observability.start(self.manifest.name,self.version,header.get('kind','task'),header.get('binding') or header.get('queue') or header.get('cron') or 'background task',parent=parent,request_id=rid,links=parents[:100])
+        header['trace']=span
+        try:
+            result=await self._run_task_untraced(header,body,timeout);self.sup.observability.finish(span,result.get('outcome','error'));return result
+        except BaseException:self.sup.observability.finish(span,'error');raise
+
+    async def _run_task_untraced(self, header: dict, body: bytes = b"", timeout: float | None = None) -> dict:
         """Run a scheduled or queue handler on an HTTP worker and return its ``task_result``."""
         slot = self.pick_worker()
         if slot is None:
@@ -428,7 +491,7 @@ class Deployment:
         fut = asyncio.get_running_loop().create_future()
         slot.pending[call_id] = fut
         try:
-            slot.child.send({"t": "http", "id": call_id, "request_id": rid, "request": request_meta}, body)
+            slot.child.send({"t": "http", "id": call_id, "request_id": rid, "request": request_meta,"trace":request_meta.get("_trace")}, body)
         except ConnectionError:
             slot.pending.pop(call_id, None)
             return {"outcome": "unavailable"}, b""
@@ -486,9 +549,15 @@ class Deployment:
             "http_workers": [w.child.pid for w in self.workers if w.child.alive],
             "executors": [e.child.pid for e in (self.scheduler.executors if self.scheduler else []) if e.child.alive],
             "inflight_http": self.inflight,
+            "workflows": dict(self.manifest.workflows),
+            "assets": dict(self.manifest.assets),
             "routes": list(self.manifest.routes),
+            "default_route": None if self.manifest.routes else default_host(self.manifest.name, self.sup.opts.base_domain),
+            "default_url": None if self.manifest.routes else default_url(
+                self.manifest.name, self.sup.opts.base_domain, self.sup.opts.public_url, urlsplit(self.sup.url).port),
             "crons": list(self.manifest.crons),
             "queues": sorted(self.manifest.queue_consumers),
+            "dead_letter_queues": sorted({s.dead_letter_queue for s in self.manifest.queue_consumers.values() if s.dead_letter_queue}),
             "secrets": sorted(self.secrets),
             "vars": sorted(self.manifest.vars),
             "bindings": {
@@ -498,6 +567,7 @@ class Deployment:
                 "buckets": dict(self.manifest.r2_buckets),
                 "queues": dict(self.manifest.queue_producers),
                 "links": dict(self.manifest.services),
+                "ratelimits": dict(self.manifest.ratelimits),
             },
         }
 
@@ -609,6 +679,12 @@ class ServeOptions:
     admin_ssl: object | None = None  # ssl.SSLContext
     admin_max_upload: int = 64 * 1024 * 1024
     on_admin_ready: Callable[[str], None] | None = None
+    base_domain: str = "localhost"
+    public_url: str | None = None
+
+    def __post_init__(self):
+        self.base_domain = validate_base_domain(self.base_domain)
+        self.public_url = validate_public_url(self.public_url, self.base_domain)
 
 
 class Supervisor:
@@ -631,14 +707,41 @@ class Supervisor:
         self.console_problem: str | None = None
         self.console_ready = False
         self.console_setup: tuple[bytes, float] | None = None
-        self.upload_tickets: dict[str, tuple[float, str | None, str | None]] = {}
+        self.upload_tickets: dict[str, tuple[float, str | None, str | None, str | None]] = {}
+        self.connections = 0
         self.log_ring = LogRing()
         self.dir_lock: FileLock | None = None
         self.control: ControlDB | None = None
+        self.workflow_store = None
+        self.workflow_tasks = set()
+        self.metrics: MetricsStore | None = None
         self.resources: ResourceStore | None = None
         self.dbservice = DbService(self)
         self.url = ""
         self._bg: set[asyncio.Task] = set()
+
+    def resource_location(self, dep, kind, target, operation="read"):
+        return self.catalog.location(dep.manifest.name,dep.app_id,kind,target,operation)
+
+    def database_location(self, app_id, manifest, target):
+        r=self.catalog.resolve(manifest.name,'database',target,app_id)
+        return r['storage_app'],r['storage_key']
+
+    def validate_resources(self, manifest, app_id, principal=None):
+        from ._deployment_policy import validate_deployment_ownership
+        validate_deployment_ownership(self,manifest)
+        self.catalog.validate(manifest,app_id,principal,self.apps[manifest.name].manifest if manifest.name in self.apps else None)
+        if '*' in manifest.routes and (manifest.name not in self.apps or '*' not in self.apps[manifest.name].manifest.routes):
+            self.access.require(principal,'*','admin')
+        active=self.apps.get(manifest.name)
+        for alias,target in manifest.services.items():
+            if active and active.manifest.services.get(alias)==target: continue
+            self.access.require(principal,target,'invoke')
+
+    def adopt_resources(self, dep):
+        self.catalog.adopt(dep.manifest,dep.app_id)
+        for binding,spec in dep.manifest.workflows.items():
+            self.workflow_store.namespace(dep.app_id,binding,spec)
 
     @property
     def dev(self) -> bool:
@@ -664,7 +767,31 @@ class Supervisor:
     async def _run_locked(self) -> None:
         check_data_dir(self.data)
         self.control = ControlDB(self.data.control_db)
+        from ._access import AccessStore
+        self.access = AccessStore(self.control.conn)
+        from ._releases import ReleaseStore
+        self.releases = ReleaseStore(self.control.conn)
+        from ._catalog import ResourceCatalog
+        self.catalog = ResourceCatalog(self.control.conn)
+        from ._previews import preview_schema
+        preview_schema(self.control.conn)
         self.resources = ResourceStore(self.data.root / "resources")
+        from ._snapshots import Snapshots
+        self.snapshots=Snapshots(self)
+        from ._delivery import Delivery
+        self.delivery=Delivery(self)
+        from ._environments import Environments
+        self.environments=Environments(self)
+        self.catalog.discover(self.resources)
+        self.catalog.discover_databases(self.control.conn.execute("SELECT app_id,manifest FROM deployments WHERE status IN ('active','ready') ORDER BY created_at"))
+        self.metrics = MetricsStore(self.data.root / "metrics.sqlite3")
+        from ._observability import Observability
+        self.observability=Observability(self.data.root/'observability.sqlite3',lambda name:list(self.control.secrets(self.apps[name].app_id).values()) if name in self.apps else [])
+        self.log_ring.start()
+        self.observation_queue=log_subscribe(5000)
+        self._spawn_bg(self.observability.consume(self.observation_queue))
+        from ._workflows import WorkflowStore
+        self.workflow_store = WorkflowStore(self.data.root / "workflows.sqlite3")
         self.runtime = runtime_path(self.data.root)
         self.liveness = Liveness()
         event(log, "supervisor starting", pid=os.getpid(), data_dir=str(self.data.root), target=target_name(),
@@ -684,7 +811,7 @@ class Supervisor:
             await self._start_http()
             await self._start_admin()
             loops = [asyncio.create_task(self._forever(f)) for f in (self._maintenance, self._cron_loop,
-                                                                      self._queue_loop, self._alarm_loop)]
+                                                                      self._queue_loop, self._alarm_loop, self._workflow_loop)]
             if self.dev and self.opts.reload:
                 loops.append(asyncio.create_task(self._forever(self._watch_dev)))
             await self.stopping.wait()
@@ -756,11 +883,34 @@ class Supervisor:
                       traceback=traceback.format_exc())
                 await asyncio.sleep(1)
 
+    async def _workflow_loop(self):
+        while True:
+            await asyncio.sleep(.5)
+            for dep in list(self.user_apps().values()):
+                for binding in dep.manifest.workflows:
+                    if len(self.workflow_tasks)>=4: break
+                    ns=self.workflow_store.namespace(dep.app_id,binding,dep.manifest.workflows[binding])
+                    run=await asyncio.to_thread(self.workflow_store.claim,ns,dep.version)
+                    if run is None: continue
+                    task=asyncio.create_task(self._run_workflow(dep,binding,ns,run))
+                    self.workflow_tasks.add(task)
+                    task.add_done_callback(self.workflow_tasks.discard)
+
+    async def _run_workflow(self,dep,binding,namespace,run):
+        result=await dep.run_task({'kind':'workflow','binding':binding,'run_id':run['id'],'params':run['params'],'lease':run['lease'],'attempt':run['attempt']},timeout=self.limits.invocation_deadline)
+        if result.get('outcome')!='ok':
+            with contextlib.suppress(ValueError):
+                await self.workflow_store.run(namespace,'fail',{'id':run['id'],'lease':run['lease'],'error':result.get('error','Workflow worker failed')},b'')
+
     async def _maintenance(self) -> None:
         tick = 0
         while True:
             await asyncio.sleep(1)
             tick += 1
+            if tick % 30 == 0:
+                await self.snapshots.tick();self.observability.prune()
+            if tick % 2 == 0:
+                await self.metrics.flush()
             for dep in list(self.apps.values()):
                 if dep.scheduler is None:
                     continue
@@ -788,6 +938,18 @@ class Supervisor:
             self.mgmt.close()
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(self.data.management_socket)
+        if self.workflow_tasks:
+            for task in list(self.workflow_tasks): task.cancel()
+            await asyncio.gather(*list(self.workflow_tasks), return_exceptions=True)
+        if self.workflow_store is not None:
+            self.workflow_store.close()
+        if self.metrics is not None:
+            try:
+                await self.metrics.flush()
+            finally:
+                self.metrics.close()
+        if hasattr(self,'observation_queue'):log_unsubscribe(self.observation_queue)
+        if hasattr(self,'observability'):self.observability.close()
         if self.resources is not None:
             self.resources.close()
         if self.control is not None:
@@ -817,6 +979,8 @@ class Supervisor:
                 raise StorageError(f"{self.data.root} holds a `hoshiko dev` deployment; use `hoshiko dev` with it")
         for info in infos:
             dep = self._load_deployment(info)
+            self.validate_resources(dep.manifest,dep.app_id)
+            self.adopt_resources(dep)
             event(log, "recovering active deployment", version=dep.version, app=dep.manifest.name)
             await dep.start()
             await self._apply_migrations(dep)
@@ -852,7 +1016,7 @@ class Supervisor:
 
     # ------------------------------------------------------------ deployments
 
-    def _write_meta(self, ddir: Path, manifest: Manifest, source: Path, python: str, migrations) -> None:
+    def _write_meta(self, ddir: Path, manifest: Manifest, source: Path, python: str, migrations, artifact_parent=None) -> None:
         ddir.mkdir(mode=0o700, parents=True, exist_ok=True)
         meta = {
             "manifest": manifest.to_dict(),
@@ -862,6 +1026,7 @@ class Supervisor:
             "migrations": {b: [m.to_wire() for m in ms] for b, ms in migrations.items()},
             "created_at": time.time(),
         }
+        if artifact_parent:meta['artifact_parent']=artifact_parent
         tmp = ddir / "deployment.json.tmp"
         tmp.write_text(json.dumps(meta, indent=2))
         os.replace(tmp, ddir / "deployment.json")
@@ -869,10 +1034,17 @@ class Supervisor:
     async def deploy_dev(self, project: Path, *, reload: bool = False) -> None:
         project = Path(project).resolve()
         manifest = load_manifest(project)
+        if not manifest.routes:
+            try:
+                default_host(manifest.name, self.opts.base_domain)
+            except ValueError as exc:
+                raise ManifestError(str(exc)) from None
         owner = next((p for p, n in self.dev_apps.items() if n == manifest.name), None)
         if owner is not None and owner != project:
             raise ManagementError(f"{owner} and {project} both define application {manifest.name!r}")
         app_id = self.control.application_id(manifest.name)
+        self.validate_resources(manifest,app_id)
+        self.catalog.adopt(manifest,app_id)
         migrations = load_all_migrations(project, manifest)
         version = self.control.create_deployment(app_id, source_digest(project), manifest.to_dict(), "dev")
         self._write_meta(self.data.deployment_dir(app_id, version), manifest, project, sys.executable, migrations)
@@ -901,9 +1073,31 @@ class Supervisor:
         async with self.deploy_lock:
             project = Path(project).resolve()
             manifest = load_manifest(project)
+            if opts.get("_preview_generation"):
+                parent,slug,generation=opts["_preview_generation"]
+                row=self.control.conn.execute('SELECT generation FROM preview_environments WHERE parent=? AND name=? AND deleted=0',(parent,slug)).fetchone()
+                if row is None or row[0]!=generation: raise ManagementError("preview was removed or replaced before deployment")
+            if opts.get("_parent_version"):
+                parent,version=opts["_parent_version"]
+                if self._require_active(parent).version!=version: raise ManagementError("parent deployment changed; refresh and retry")
+            if opts.get("_principal"):
+                self.access.require(opts["_principal"],manifest.name,"settings" if opts.get("_settings_deploy") else "deploy")
+            if "_expected_version" in opts:
+                active = self._require_active(manifest.name)
+                if active.version != opts["_expected_version"]:
+                    raise ManagementError("This application changed while settings were open. Reload settings and try again.")
+                if (set(manifest.vars) | manifest.binding_names()) & set(self.control.secrets(active.app_id)):
+                    raise ManagementError("A variable or binding cannot share a name with a stored secret.")
+            if not manifest.routes:
+                try:
+                    default_host(manifest.name, self.opts.base_domain)
+                except ValueError as exc:
+                    raise ManagementError(str(exc)) from None
             if manifest.name == CONSOLE_APP and not opts.get("_console"):
                 raise ManagementError(f"{CONSOLE_APP!r} is reserved for Hoshiko's dashboard; rename your hoshi")
             app_id = self.control.application_id(manifest.name)
+            self.validate_resources(manifest,app_id,opts.get("_principal"))
+            self.catalog.prepare(manifest,app_id)
             migrations = load_all_migrations(project, manifest)
             digest = opts.get("_digest") or source_digest(project)
             version = self.control.create_deployment(app_id, digest, manifest.to_dict(), "build")
@@ -912,34 +1106,44 @@ class Supervisor:
             try:
                 ddir.mkdir(mode=0o700, parents=True)
                 copy_source(project, ddir / "src")
-                python = await build_environment(
-                    opts.get("python") or self.opts.python,
-                    ddir,
-                    project / LOCK_NAME,
-                    find_links=opts.get("find_links") or [],
-                    no_index=bool(opts.get("no_index")),
-                    index_url=opts.get("index_url"),
-                    progress=progress,
-                    host_paths=host_site_paths() if manifest.name == CONSOLE_APP and opts.get("_console") else None,
-                )
+                if opts.get('_reuse_python'):
+                    python=opts['_reuse_python']
+                    if not Path(python).is_file():raise BuildError('the source dependency environment is unavailable')
+                    progress('reusing the verified artifact dependency environment')
+                else:
+                    python = await build_environment(
+                        opts.get("python") or self.opts.python,
+                        ddir,
+                        project / LOCK_NAME,
+                        find_links=opts.get("find_links") or [],
+                        no_index=bool(opts.get("no_index")),
+                        index_url=opts.get("index_url"),
+                        progress=progress,
+                        host_paths=host_site_paths() if manifest.name == CONSOLE_APP and opts.get("_console") else None,
+                    )
                 progress("validating in the deployment interpreter")
                 await validate(python, self.runtime, ddir / "src", manifest)
                 progress("validating migrations against database ledgers")
                 for binding, migs in migrations.items():
                     spec = manifest.databases[binding]
                     await self.dbservice.control({
-                        "t": "migrate", "app_id": app_id, "database_id": spec.database_id,
+                        "t": "migrate", "app_id": self.database_location(app_id,manifest,spec.database_id)[0], "database_id": self.database_location(app_id,manifest,spec.database_id)[1],
                         "migrations": [m.to_wire() for m in migs], "dry_run": True,
                     })
-                self._write_meta(ddir, manifest, ddir / "src", python, migrations)
+                self._write_meta(ddir, manifest, ddir / "src", python, migrations,artifact_parent=opts.get("_artifact_parent"))
                 self.control.set_status(app_id, version, "ready")
             except BaseException as exc:
                 self.control.set_status(app_id, version, "failed", str(exc))
                 raise
+            if opts.get('_build_only'):
+                self.control.set_status(app_id,version,'candidate')
+                progress(f'version {version} built; active traffic was unchanged')
+                return {"version":version,"app_id":app_id,"name":manifest.name,"candidate":True}
             dep = Deployment(self, app_id=app_id, version=version, kind="build", manifest=manifest,
                              source_dir=ddir / "src", python=python, migrations=migrations,
                              secrets=self._secrets_for(app_id, manifest))
             try:
+                self.validate_resources(manifest,app_id,opts.get("_principal"))
                 await self.activate(dep, progress)
             except BaseException as exc:
                 self.control.set_status(app_id, version, "failed", str(exc))
@@ -951,7 +1155,7 @@ class Supervisor:
         for binding, migs in dep.migrations.items():
             spec = dep.manifest.databases[binding]
             result = await self.dbservice.control({
-                "t": "migrate", "app_id": dep.app_id, "database_id": spec.database_id,
+                "t": "migrate", "app_id": self.database_location(dep.app_id,dep.manifest,spec.database_id)[0], "database_id": self.database_location(dep.app_id,dep.manifest,spec.database_id)[1],
                 "migrations": [m.to_wire() for m in migs], "dry_run": False,
             })
             for name in result.get("applied", []):
@@ -961,6 +1165,7 @@ class Supervisor:
 
     async def activate(self, cand: Deployment, progress: Callable[[str], None], *, same_version: bool = False) -> None:
         name = cand.manifest.name
+        self.validate_resources(cand.manifest,cand.app_id)
         progress("starting worker and executor pools")
         await cand.start()
         old = self.apps.get(name)
@@ -993,6 +1198,7 @@ class Supervisor:
             self.paused.discard(name)
             await cand.stop()
             raise
+        self.adopt_resources(cand)
         self.apps[name] = cand
         self.paused.discard(name)
         event(log, "deployment active", version=cand.version, app=name)
@@ -1062,10 +1268,11 @@ class Supervisor:
                 if name in self.paused:
                     continue
                 for consumer in dep.manifest.queue_consumers.values():
-                    key = (name, consumer.queue)
+                    source=self.resource_location(dep,'queue',consumer.queue,'write')['storage_key']
+                    key = source
                     if key in running and not running[key].done():
                         continue
-                    count, oldest = await asyncio.to_thread(self.resources.queue_oldest_ready, consumer.queue)
+                    count, oldest = await asyncio.to_thread(self.resources.queue_oldest_ready, source)
                     if count == 0:
                         continue
                     if count < consumer.max_batch_size and time.time() - oldest < consumer.max_batch_timeout:
@@ -1074,7 +1281,9 @@ class Supervisor:
 
     async def _deliver_batch(self, dep: Deployment, consumer) -> None:
         lease = max(60.0, 4 * self.limits.invocation_deadline)
-        msgs = await asyncio.to_thread(self.resources.queue_lease, consumer.queue, consumer.max_batch_size, lease)
+        source=self.resource_location(dep,'queue',consumer.queue,'write')['storage_key']
+        dead_target=self.resource_location(dep,'queue',consumer.dead_letter_queue,'write')['storage_key'] if consumer.dead_letter_queue else None
+        msgs = await asyncio.to_thread(self.resources.queue_lease, source, consumer.max_batch_size, lease)
         if not msgs:
             return
         rid = uuid.uuid4().hex
@@ -1096,7 +1305,7 @@ class Supervisor:
             if decision is None:
                 acked.append(m["id"])
             elif m["attempts"] > consumer.max_retries:
-                dead[m["id"]] = consumer.dead_letter_queue
+                dead[m["id"]] = dead_target
             else:
                 retried[m["id"]] = consumer.retry_delay if decision < 0 else float(decision)
         await asyncio.to_thread(self.resources.queue_settle, acked, retried, dead)
@@ -1169,7 +1378,7 @@ class Supervisor:
     def route(self, host: str | None) -> Deployment | None:
         """Pick the application for a request's host name (the dashboard is only on the admin port)."""
         apps = [d for d in self.apps.values() if d.manifest.name != CONSOLE_APP]
-        if len(apps) <= 1:
+        if len(apps) <= 1 and (self.opts.dev_projects or self.opts.base_domain == "localhost"):
             return apps[0] if apps else None
         host = (host or "").lower().rstrip(".")
         for d in apps:
@@ -1182,9 +1391,20 @@ class Supervisor:
                     best = (len(r), d)
         if best is not None:
             return best[1]
-        return next((d for d in apps if not d.manifest.routes or "*" in d.manifest.routes), None)
+        for d in apps:
+            if not d.manifest.routes and host == default_host(d.manifest.name, self.opts.base_domain):
+                return d
+        return next((d for d in apps if "*" in d.manifest.routes), None)
 
-    async def forward(self, dep: Deployment, rid: str, request_meta: dict, body: bytes,
+    async def forward(self,dep:Deployment,rid:str,request_meta:dict,body:bytes,collect:bool=False)->tuple[dict,bytes]:
+        name=request_meta.get('method','GET')+' '+urlsplit(request_meta.get('url','/')).path
+        span=self.observability.start(dep.manifest.name,dep.version,'service',name,parent=request_meta.get('_trace') or self.observability.context(rid),request_id=rid)
+        try:
+            result=await self._forward_untraced(dep,rid,dict(request_meta,_trace=span),body,collect)
+            self.observability.finish(span,(result[0].get('response') or {}).get('status',result[0].get('outcome','error')));return result
+        except BaseException:self.observability.finish(span,'error');raise
+
+    async def _forward_untraced(self, dep: Deployment, rid: str, request_meta: dict, body: bytes,
                       collect: bool = False) -> tuple[dict, bytes]:
         dep.inflight += 1
         dep.drained.clear()
@@ -1215,7 +1435,13 @@ class Supervisor:
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         sockname = writer.get_extra_info("sockname")
         default_host = f"{sockname[0]}:{sockname[1]}" if sockname else "localhost"
+        self.connections += 1
         try:
+            if self.connections > MAX_HTTP_CONNECTIONS:
+                with contextlib.suppress(Exception):
+                    writer.write(simple_response(503, "Server is busy, try again shortly", extra=[("retry-after", "1")]))
+                    await writer.drain()
+                return
             while True:
                 try:
                     req = await read_request_with_continue(reader, writer, self.limits, "http", default_host)
@@ -1228,16 +1454,17 @@ class Supervisor:
                 keep_alive = await self._dispatch(req, reader, writer)
                 if not keep_alive:
                     break
-        except (ConnectionError, asyncio.IncompleteReadError, OSError):
+        except (ConnectionError, asyncio.IncompleteReadError, OSError, asyncio.TimeoutError):
             pass
         finally:
+            self.connections -= 1
             with contextlib.suppress(Exception):
                 writer.close()
 
     async def _dispatch(self, req, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
         """Serve one request; returns whether the connection stays open."""
         rid = uuid.uuid4().hex
-        extra = [("hoshiko-request-id", rid)]
+        extra = [("hoshiko-request-id", rid),("hoshiko-trace-id",rid)]
 
         async def reply(status: int, text: str, more: list | None = None) -> bool:
             writer.write(simple_response(status, text, keep_alive=req.keep_alive, extra=extra + (more or [])))
@@ -1250,27 +1477,33 @@ class Supervisor:
                 return await reply(503, "No active deployment", [("retry-after", "1")])
             return await reply(404, "No application is routed for this host name")
         if dep.manifest.name in self.paused:
+            self.metrics.record(dep.app_id, dep.version, 503, 0)
             return await reply(503, "Deployment activation in progress", [("retry-after", "1")])
         if self.admitted >= self.limits.max_admitted_http:
+            self.metrics.record(dep.app_id, dep.version, 503, 0)
             event(log, "http admission rejected", logging.WARNING, request_id=rid, admitted=self.admitted)
             return await reply(503, "Server overloaded", [("retry-after", "1")])
         if is_websocket_upgrade(req):
             return await self._websocket(dep, req, rid, reader, writer)
         started = time.monotonic()
+        metric_status = 502
+        trace=self.observability.start(dep.manifest.name,dep.version,'http',req.method+' '+urlsplit(req.url).path,request_id=rid)
         self.admitted += 1
         dep.inflight += 1
         dep.drained.clear()
         try:
             meta, body = await dep.handle_http(
-                rid, {"method": req.method, "url": req.url, "headers": req.headers}, req.body
+                rid, {"method": req.method, "url": req.url, "headers": req.headers,"_trace":trace}, req.body
             )
             outcome = meta.get("outcome")
             if outcome in ("worker_exit", "unavailable"):
                 status = 502 if outcome == "worker_exit" else 503
+                metric_status = status
                 event(log, "http request failed", logging.ERROR, request_id=rid, outcome=outcome,
                       version=dep.version)
                 return await reply(status, "HTTP worker unavailable")
             response = meta["response"]
+            metric_status = response["status"]
             headers = [tuple(h) for h in response["headers"]] + extra
             head = req.method == "HEAD"
             if meta.get("stream"):
@@ -1285,6 +1518,8 @@ class Supervisor:
                   duration_ms=round((time.monotonic() - started) * 1000, 3))
             return keep_alive
         finally:
+            self.observability.finish(trace,metric_status)
+            self.metrics.record(dep.app_id, dep.version, metric_status, (time.monotonic() - started) * 1000)
             self.admitted -= 1
             dep.inflight -= 1
             if dep.inflight == 0:
@@ -1422,23 +1657,44 @@ class Supervisor:
 
     async def _mgmt_op(self, req: dict, progress, body: bytes = b"") -> dict:
         op = req.get("op")
-        if op and op.startswith(("workspace_", "job_")) or op in ("logs_since", "upload_ticket"):
+        principal=req.get("_principal")
+        self.access.authorize(principal,op,req,self)
+        if op=='developer_manage':
+            from ._devtools_api import DeveloperAPI
+            return await DeveloperAPI(self).call(req)
+        if op=='release_manage':
+            from ._release_api import ReleaseAPI
+            return await ReleaseAPI(self).call(req)
+        if op in ('catalog_manage','resource_explore'):
+            from ._resource_api import ResourceAPI
+            return await ResourceAPI(self).call(op,req)
+        if op == "access_manage":
+            if req.get("action","get")=="set": self.access.set(req.get("principal"),req.get("policy"))
+            return {"policy":self.access.get(req.get("principal","user:unknown"))}
+        if op in ("resource_manage", "queue_manage", "playground_request", "rpc_manage", "cache_manage", "preview_manage", "workflow_manage"):
+            from ._platform import PlatformAPI
+            return await PlatformAPI(self).call(op, req)
+        if op and op.startswith(("workspace_", "job_")) or op in ("logs_since", "upload_ticket", "configuration_get", "configuration_deploy", "metrics_get"):
             return await self._console_op(op, req, body)
         if op == "health":
             return {"live": True, "ready": self.is_ready()}
         if op == "status":
-            apps = [d.describe() for d in self.user_apps().values()]
+            visible={name:d for name,d in self.user_apps().items() if self.access.allowed(principal,name,"read")}
+            apps = [d.describe() for d in visible.values()]
             return {
                 "ready": self.is_ready(),
                 "url": self.url,
+                "base_domain": self.opts.base_domain,
+                "is_admin": self.access.allowed(principal,"*","admin"),
+                "capabilities": {name:[c for c in ("read","deploy","settings","secrets","storage","queues","invoke","preview","workflow") if self.access.allowed(principal,name,c)] for name in visible},
                 "target": target_name(),
                 "active": apps[0] if len(apps) == 1 else None,
                 "apps": apps,
                 "deployments": [
                     dict(d, app=name) for app_id, name in self.control.applications()
-                    if name != CONSOLE_APP for d in self.control.deployments(app_id)
+                    if name in visible for d in self.control.deployments(app_id)
                 ],
-                "queues": await asyncio.to_thread(self.resources.queue_depths),
+                "queues": {q:n for q,n in (await asyncio.to_thread(self.resources.queue_depths)).items() if any(q in d.manifest.queue_consumers or q in d.manifest.queue_producers.values() or any(spec.dead_letter_queue==q for spec in d.manifest.queue_consumers.values()) for d in visible.values())},
             }
         if op == "deploy":
             if self.dev:
@@ -1461,7 +1717,7 @@ class Supervisor:
         if op in ("secret_put", "secret_delete", "secret_list"):
             return await self._secret_op(op, req)
         if op == "rollback":
-            return await self.rollback(req.get("app"), req.get("version"), progress)
+            return await self.rollback(req.get("app"), req.get("version"), progress,principal=principal)
         if op == "console_setup_issue":
             if self.admin is None:
                 raise ManagementError("enable the admin server with `hoshiko serve --admin` first")
@@ -1487,17 +1743,37 @@ class Supervisor:
             name = req.get("name") or ""
             if not TOKEN_NAME.match(name):
                 raise ManagementError("token names are 1-64 letters, digits, '.', '_' or '-'")
+            member = principal if isinstance(principal, str) and principal.startswith("user:") else None
+            if member is not None:
+                if not name.startswith("u" + member.split(":", 1)[1] + "."):
+                    raise ManagementError("permission denied: members can only create tokens named u<id>.*")
+                if req.get("policy") is None:
+                    raise ManagementError("a token policy is required")
+                self.access.validate("token:" + name, req["policy"])
+                if not _policy_within(req["policy"], self.access.get(member)):
+                    raise ManagementError("permission denied: token capabilities exceed your access")
+            elif req.get("policy") is not None:
+                self.access.validate("token:"+name,req["policy"])
             token, token_id, digest = new_token()
             self.control.create_token(name, token_id, digest)
+            if req.get("policy") is not None: self.access.set("token:"+name,req["policy"])
             event(log, "admin token created", name=name)
             return {"name": name, "token": token}
         if op == "token_list":
-            return {"tokens": self.control.tokens()}
+            tokens=self.control.tokens()
+            if principal and principal.startswith("user:"):
+                tokens=[t for t in tokens if t['name'].startswith('u'+principal.split(':')[1]+'.')]
+            return {"tokens": [dict(t,policy=self.access.get('token:'+t['name'])) for t in tokens]}
         if op == "token_revoke":
-            if not self.control.revoke_token(req.get("name") or ""):
-                raise ManagementError(f"there is no token named {req.get('name')!r}")
-            event(log, "admin token revoked", name=req.get("name"))
-            return {"revoked": req.get("name")}
+            name = req.get("name") or ""
+            if isinstance(principal, str) and principal.startswith("user:") and not name.startswith("u" + principal.split(":", 1)[1] + "."):
+                raise ManagementError("permission denied: members can only revoke their own tokens")
+            if not self.control.revoke_token(name):
+                raise ManagementError(f"there is no token named {name!r}")
+            self.access.remove("token:" + name)
+            self.catalog.remove_principal("token:" + name)
+            event(log, "admin token revoked", name=name)
+            return {"revoked": name}
         raise ManagementError(f"unknown operation {op!r}")
 
     # ------------------------------------------------------------ dashboard operations
@@ -1517,6 +1793,63 @@ class Supervisor:
         from ._workspace import WorkspaceError
 
         app = req.get("app")
+        if op == "metrics_get":
+            dep = self._require_active(app)
+            if dep.manifest.name == CONSOLE_APP:
+                raise ManagementError("metrics are available for user applications")
+            return await self.metrics.snapshot(dep.app_id, req.get("window", "24h"), req.get("version"))
+        if op in ("configuration_get", "configuration_deploy"):
+            from ._configuration import manifest_toml, validate_configuration
+            from ._manifest import manifest_path
+            from ._workspace import Workspace
+            dep = self._require_active(app)
+            if dep.manifest.name == CONSOLE_APP:
+                raise ManagementError("the dashboard's own configuration is managed by Hoshiko")
+            if op == "configuration_get":
+                return {"version": dep.version, "configuration": dep.manifest.to_dict(),
+                        "toml": manifest_toml(dep.manifest)}
+            if self.dev:
+                raise ManagementError("Settings deployment requires `hoshiko serve`; dev uses your local project.")
+            if type(req.get("version")) is not int or req["version"] != dep.version:
+                raise ManagementError("This application changed while settings were open. Reload settings and try again.")
+            try:
+                manifest = validate_configuration(req.get("configuration"), dep.manifest.name)
+                self.validate_resources(manifest,dep.app_id,req.get("_principal"))
+                if (set(manifest.vars) | manifest.binding_names()) & set(self.control.secrets(dep.app_id)):
+                    raise ManifestError("A variable or binding cannot share a name with a stored secret. Remove or rename it first.")
+                if not manifest.routes:
+                    default_host(manifest.name, self.opts.base_domain)
+            except (ManifestError, ValueError) as exc:
+                raise ManagementError(str(exc)) from None
+            work = self.data.root / "uploads" / ("settings-" + uuid.uuid4().hex)
+            work.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            original = manifest_path(dep.source_dir).read_text()
+            content = manifest_toml(manifest)
+
+            async def deploy_configuration(progress):
+                await asyncio.to_thread(copy_source, dep.source_dir, work)
+                target = manifest_path(work)
+                target.chmod(0o600)
+                target.write_text(content, encoding="utf-8")
+                return await self.deploy(work, {"_expected_version": req["version"],"_principal":req.get("_principal"),"_settings_deploy":True}, progress)
+
+            def done(job):
+                try:
+                    # Keep pending code edits, while bringing an unchanged editor manifest forward.
+                    ws = Workspace(self.data.root / "workspaces" / dep.app_id)
+                    if job.ok and ws.exists and ws.base_version == dep.version:
+                        path = manifest_path(ws.src)
+                        if path.read_text() == original:
+                            ws.write(path.name, content)
+                            ws.set_base(job.result["version"])
+                finally:
+                    from ._admin import _remove_tree
+                    _remove_tree(work)
+
+            job = self.jobs.start("configuration", deploy_configuration, done)
+            job.app=app
+            event(log, "settings deploy job started", app=app, job=job.id, by=req.get("by"))
+            return {"job": job.id}
         try:
             if op == "workspace_info":
                 ws = await asyncio.to_thread(self._workspace, app)
@@ -1544,10 +1877,10 @@ class Supervisor:
             ticket = secrets.token_urlsafe(32)
             now = time.monotonic()
             self.upload_tickets = {t: v for t, v in self.upload_tickets.items() if v[0] > now}
-            self.upload_tickets[ticket] = (now + 300, req.get("by"), req.get("index_url") or None)
+            self.upload_tickets[ticket] = (now + 300, req.get("by"), req.get("index_url") or None, req.get("_principal"))
             return {"url": f"/upload/{ticket}"}
         if op == "logs_since":
-            return self.log_ring.since(int(req.get("after") or 0), req.get("app") or None)
+            return self.log_ring.since(int(req.get("after") or 0), req.get("app") or None, strict_app=not self.access.allowed(req.get("_principal"),"*","admin"))
         if op == "job_poll":
             job = self.jobs.get(req.get("id") or "")
             if job is None:
@@ -1556,7 +1889,7 @@ class Supervisor:
         if op == "job_deploy":
             if self.dev:
                 raise ManagementError("`hoshiko dev` serves the local project; use `hoshiko serve` for deployments")
-            opts = {"index_url": req.get("index_url") or None}
+            opts = {"index_url": req.get("index_url") or None, "_principal":req.get("_principal")}
             if req.get("source") == "workspace":
                 ws = await asyncio.to_thread(self._workspace, app)
 
@@ -1576,12 +1909,13 @@ class Supervisor:
                     raise ManagementError(exc.message) from None
                 job = self.jobs.start("deploy", lambda progress: self.deploy(project, opts, progress),
                                       lambda job: _remove_tree(work))
+            job.app=app
             event(log, "deploy job started", job=job.id, source=req.get("source") or "upload",
                   by=req.get("by"))
             return {"job": job.id}
         raise ManagementError(f"unknown operation {op!r}")
 
-    async def rollback(self, app: str | None, version, progress) -> dict:
+    async def rollback(self, app: str | None, version, progress, *, principal=None) -> dict:
         """Re-activate an earlier built version of an application."""
         if self.dev:
             raise ManagementError("`hoshiko dev` has no versions to roll back to")
@@ -1609,6 +1943,7 @@ class Supervisor:
                 raise ManagementError(f"the files of version {version} are gone")
             progress(f"rolling {current.manifest.name} back from version {current.version} to {version}")
             cand = self._load_deployment({"app_id": current.app_id, "version": version, "kind": "build"})
+            self.validate_resources(cand.manifest,cand.app_id,principal)
             await self.activate(cand, progress)
             return {"app": current.manifest.name, "version": version, "previous": current.version}
 
@@ -1638,8 +1973,10 @@ class Supervisor:
             raise ManagementError(str(exc)) from None
         if not parts:
             raise ManagementError("no SQL statements to run")
+        location=self.resource_location(dep,'database',spec.database_id)
         meta, _ = await self.dbservice.call({
-            "t": "query", "app_id": dep.app_id, "database_id": spec.database_id, "op": "batch",
+            "t": "query", "app_id": location['storage_app'], "database_id": location['storage_key'], "op": "batch",
+            "read_only":not self.catalog.allowed(location['id'],'app:'+dep.manifest.name,'write'),
             "statements": [{"sql": p, "params": []} for p in parts],
         })
         if meta.get("outcome") != "committed":
@@ -1649,17 +1986,31 @@ class Supervisor:
 
     async def _secret_op(self, op: str, req: dict) -> dict:
         name = req.get("app")
-        dep = self._require_active(name) if (not name or name in self.apps) else None
-        app_name = dep.manifest.name if dep is not None else name
-        app_id = dep.app_id if dep is not None else self.control.application_id(app_name)
+        if name is not None and (not isinstance(name, str) or not APP_NAME.fullmatch(name)):
+            raise ManagementError("application names are lowercase letters, digits and hyphens")
+        if not name:
+            dep = self._require_active(None)
+            app_name, app_id = dep.manifest.name, dep.app_id
+        elif name in self.apps:
+            dep = self.apps[name]
+            app_name, app_id = name, dep.app_id
+        else:
+            dep, app_name = None, name
+            if op == "secret_list":
+                app_id = self.control.find_application(app_name)
+                if app_id is None:
+                    return {"app": app_name, "secrets": []}
+            else:
+                app_id = self.control.application_id(app_name)
         if op == "secret_list":
             return {"app": app_name, "secrets": sorted(self.control.secrets(app_id))}
         secret = req.get("name") or ""
         if not SECRET_NAME.match(secret):
             raise ManagementError("secret names are letters, digits and underscores, not starting with a digit")
-        if dep is not None and (secret in dep.manifest.binding_names() or secret in dep.manifest.vars):
-            raise ManagementError(f"{secret!r} is already a binding or variable of {app_name}")
         async with self.deploy_lock:
+            dep = self.apps.get(app_name)
+            if op == "secret_put" and dep is not None and (secret in dep.manifest.binding_names() or secret in dep.manifest.vars):
+                raise ManagementError(f"{secret!r} is already a binding or variable of {app_name}")
             if op == "secret_put":
                 value = req.get("value")
                 if not isinstance(value, str) or len(value.encode()) > 5 * 1024:
@@ -1726,18 +2077,20 @@ class Supervisor:
             (b.binding for b in dep.manifest.databases.values() if b.database_id == ref), None
         )
         migs = dep.migrations.get(binding, []) if binding else []
-        path = self.data.database_db(dep.app_id, database_digest(dep.app_id, database_id))
+        location=self.resource_location(dep,"database",database_id,"read" if op=="backup_database" else "write")
+        storage_app=location["storage_app"];database_id=location["storage_key"]
+        path = self.data.database_db(storage_app, database_digest(storage_app, database_id))
         if op == "backup_database":
             dest = Path(req["dest"]).resolve()
             if dest.exists() and not req.get("overwrite"):
                 raise ManagementError(f"{dest} exists; pass --force to overwrite it")
-            await self.dbservice.control({"t": "backup", "app_id": dep.app_id, "database_id": database_id,
+            await self.dbservice.control({"t": "backup", "app_id": storage_app, "database_id": database_id,
                                           "dest": str(dest)})
             return {"dest": str(dest), "database_id": database_id}
         if path.exists() and not req.get("overwrite"):
             raise ManagementError("the database already has state; confirm with --yes to overwrite it")
         result = await self.dbservice.control({
-            "t": "restore", "app_id": dep.app_id, "database_id": database_id,
+            "t": "restore", "app_id": storage_app, "database_id": database_id,
             "src": str(Path(req["src"]).resolve()), "migrations": [m.to_wire() for m in migs],
         })
         return {"restored": True, "database_id": database_id, "migrations_applied": result.get("applied", [])}
@@ -1747,6 +2100,16 @@ class Supervisor:
 # Helpers
 
 TOKEN_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+APP_NAME = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+MAX_HTTP_CONNECTIONS = 1024
+
+
+def _policy_within(policy: dict, own: dict) -> bool:
+    for app, capabilities in policy.items():
+        allowed = set(own.get("*", [])) | set(own.get(app, []))
+        if "*" not in allowed and not set(capabilities) <= allowed:
+            return False
+    return True
 MANAGEMENT_ERRORS = (ManagementError, ActivationError, BuildError, ManifestError, MigrationError,
                      ChildStartError, StorageError, ValueError, OSError, sqlite3.Error)
 

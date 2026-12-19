@@ -69,6 +69,17 @@ class ObjectHandle:
         r = meta["response"]
         return Response(body, status=r["status"], headers=[tuple(h) for h in r["headers"]])
 
+    async def call(self, method: str, *args, **kwargs):
+        from ._rpc import rpc_request
+        response=await self.fetch(rpc_request(method,args,kwargs))
+        return response.json_body()
+
+    def __getattr__(self, method):
+        if method.startswith("_"): raise AttributeError(method)
+        async def invoke(*args, **kwargs):
+            return await self.call(method,*args,**kwargs)
+        return invoke
+
     def __repr__(self) -> str:
         return f"<ObjectHandle {self._ns._binding}:{self.name!r}>"
 
@@ -285,6 +296,18 @@ def _to_bytes(value) -> tuple[bytes, str]:
     if isinstance(value, str):
         return value.encode("utf-8"), "text"
     raise TypeError("value must be str or bytes")
+
+
+class RateLimiter:
+    """Atomic, per-application rate limits shared by every HTTP worker on this server."""
+
+    def __init__(self, binding: str, transport):
+        self.binding = binding
+        self.transport = transport
+
+    async def limit(self, *, key: str) -> _AttrDict:
+        meta, _ = await _resource(self.transport, "ratelimit", self.binding, "limit", {"key": key})
+        return _AttrDict(success=meta["success"])
 
 
 class KVNamespace:

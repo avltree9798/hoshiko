@@ -32,6 +32,7 @@ import logging
 import os
 import secrets
 import shutil
+from contextvars import ContextVar
 import stat
 import tarfile
 import time
@@ -49,6 +50,8 @@ from ._log import subscribe as log_subscribe
 from ._log import unsubscribe as log_unsubscribe
 from ._manifest import LEGACY_MANIFEST_NAME, MANIFEST_NAME
 
+_TOKEN_PRINCIPAL = ContextVar("admin_token_principal", default=None)
+
 if TYPE_CHECKING:
     from ._supervisor import Supervisor
 
@@ -62,9 +65,40 @@ MAX_UNPACKED_BYTES = 512 * 1024 * 1024
 MAX_ARCHIVE_FILES = 20_000
 FAILURE_WINDOW = 300.0
 MAX_FAILURES = 20
+READ_TIMEOUT = 30.0
+BODY_TIMEOUT = 300.0
+MAX_CONNECTIONS = 256
+MAX_UPLOADS = 8
+
+
+def _trusted_proxies() -> set[str]:
+    raw = os.environ.get("HOSHIKO_TRUSTED_PROXIES", "")
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _client_ip(peer: str, headers: dict[str, str], trusted: set[str]) -> str:
+    """The caller's address: the forwarded-for client only when the peer is a trusted proxy."""
+    if peer in trusted:
+        forwarded = headers.get("x-forwarded-for")
+        if forwarded:
+            candidate = forwarded.rsplit(",", 1)[-1].strip()
+            if candidate:
+                return candidate
+    return peer
 
 _STATIC = {
+    "/docs/": ("docs/index.html", "text/html; charset=utf-8"),
+    "/docs/style.css": ("docs/style.css", "text/css; charset=utf-8"),
+    "/docs/app.js": ("docs/app.js", "text/javascript; charset=utf-8"),
+    "/docs/pages.js": ("docs/pages.js", "text/javascript; charset=utf-8"),
+    "/static/dialogs.js": ("dialogs.js", "text/javascript; charset=utf-8"),
     "/static/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/static/developer.js": ("developer.js", "text/javascript; charset=utf-8"),
+    "/static/releases.js": ("releases.js", "text/javascript; charset=utf-8"),
+    "/static/explorers.js": ("explorers.js", "text/javascript; charset=utf-8"),
+    "/static/platform.js": ("platform.js", "text/javascript; charset=utf-8"),
+    "/static/metrics.js": ("metrics.js", "text/javascript; charset=utf-8"),
+    "/static/settings.js": ("settings.js", "text/javascript; charset=utf-8"),
     "/static/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
     "/static/favicon.svg": ("favicon.svg", "image/svg+xml"),
     "/favicon.ico": ("favicon.svg", "image/svg+xml"),
@@ -287,6 +321,12 @@ class AdminServer:
         self.server: asyncio.AbstractServer | None = None
         self.url = ""
         self._failures: dict[str, list[float]] = {}
+        self.read_timeout = READ_TIMEOUT
+        self.body_timeout = BODY_TIMEOUT
+        self.max_connections = MAX_CONNECTIONS
+        self.trusted_proxies = _trusted_proxies()
+        self._connections = 0
+        self._uploads = asyncio.Semaphore(MAX_UPLOADS)
 
     async def start(self) -> str:
         self.server = await asyncio.start_server(self._handle, self.host, self.port, ssl=self.ssl,
@@ -308,10 +348,15 @@ class AdminServer:
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         peer = writer.get_extra_info("peername")
         peer_ip = peer[0] if peer else "?"
+        self._connections += 1
         try:
+            if self._connections > self.max_connections:
+                return
             while True:
                 try:
-                    req = await self._read_head(reader, peer_ip)
+                    req = await asyncio.wait_for(self._read_head(reader, peer_ip), timeout=self.read_timeout)
+                except asyncio.TimeoutError:
+                    return
                 except AdminError as exc:
                     writer.write(_json_response(exc.status, {"error": exc.message}, keep_alive=False))
                     await writer.drain()
@@ -333,6 +378,7 @@ class AdminServer:
         except (ConnectionError, asyncio.IncompleteReadError, OSError):
             pass
         finally:
+            self._connections -= 1
             with contextlib.suppress(Exception):
                 writer.close()
 
@@ -384,35 +430,62 @@ class AdminServer:
         if req.headers.get("expect", "").lower() == "100-continue":
             writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
             await writer.drain()
-        req.body = await reader.readexactly(length) if length else b""
+        if not length:
+            req.body = b""
+            return
+        try:
+            req.body = await asyncio.wait_for(reader.readexactly(length), timeout=self.body_timeout)
+        except asyncio.TimeoutError:
+            raise AdminError(408, "request body timed out") from None
 
     # ------------------------------------------------------------ auth
 
+    def _record_failure(self, client: str, now: float) -> None:
+        recent = [t for t in self._failures.get(client, []) if now - t < FAILURE_WINDOW]
+        recent.append(now)
+        self._failures[client] = recent
+        if len(self._failures) > 10_000:
+            excess = len(self._failures) - 10_000
+            oldest = sorted(self._failures, key=lambda peer: max(self._failures[peer]) if self._failures[peer] else 0.0)
+            for peer in oldest[:excess]:
+                del self._failures[peer]
+
     def _authenticate(self, req: _Request) -> None:
+        client = _client_ip(req.peer, req.headers, self.trusted_proxies)
+        req.client = client
         now = time.monotonic()
-        recent = [t for t in self._failures.get(req.peer, []) if now - t < FAILURE_WINDOW]
+        recent = [t for t in self._failures.get(client, []) if now - t < FAILURE_WINDOW]
         if len(recent) >= MAX_FAILURES:
             raise AdminError(429, "too many failed sign-ins; try again in a few minutes")
         auth = req.headers.get("authorization", "")
         scheme, _, token = auth.partition(" ")
         name = check_token(self.sup.control, token.strip()) if scheme.lower() == "bearer" else None
         if name is None:
-            recent.append(now)
-            self._failures[req.peer] = recent
-            if len(self._failures) > 10_000:
-                self._failures.clear()
-            event(log, "admin sign-in rejected", logging.WARNING, peer=req.peer, path=req.path)
+            self._record_failure(client, now)
+            event(log, "admin sign-in rejected", logging.WARNING, peer=client, path=req.path)
             raise AdminError(401, "a valid access token is required (create one with `hoshiko token create`)")
-        self._failures.pop(req.peer, None)
+        self._failures.pop(client, None)
         req.token_name = name
 
     # ------------------------------------------------------------ routing
 
     async def _serve(self, req: _Request, reader, writer, keep_alive: bool) -> bool:
-        if req.method == "GET" and req.path in _STATIC:
+        _TOKEN_PRINCIPAL.set(None)
+        if req.method in ("GET","HEAD") and req.path == "/docs":
+            headers=[("location","/docs/"),("content-length","0")]
+            if not keep_alive: headers.append(("connection","close"))
+            writer.write(_head(302,headers));await writer.drain()
+            return keep_alive
+        if req.path.startswith("/docs/") and req.path not in _STATIC:
+            raise AdminError(404,"documentation page not found")
+        if (req.method == "GET" or req.method == "HEAD" and req.path.startswith("/docs/")) and req.path in _STATIC:
             filename, ctype = _STATIC[req.path]
             body = resources.files("hoshiko").joinpath("dashboard", filename).read_bytes()
-            writer.write(_response(200, body, ctype, keep_alive=keep_alive))
+            if req.method=="HEAD":
+                headers=[("content-type",ctype),("content-length",str(len(body)))]
+                if not keep_alive:headers.append(("connection","close"))
+                writer.write(_head(200,headers))
+            else:writer.write(_response(200, body, ctype, keep_alive=keep_alive))
             await writer.drain()
             return keep_alive
         if req.method == "GET" and req.path.startswith("/monaco/"):
@@ -423,10 +496,12 @@ class AdminServer:
         if not req.path.startswith("/api/"):
             return await self._proxy_console(req, reader, writer, keep_alive)
         self._authenticate(req)
+        _TOKEN_PRINCIPAL.set("token:"+req.token_name)
         route = (req.method, req.path)
         if route == ("POST", "/api/deploy"):
-            await self._read_body(req, reader, writer, self.max_upload)
-            await self._deploy(req, writer)
+            async with self._uploads:
+                await self._read_body(req, reader, writer, self.max_upload)
+                await self._deploy(req, writer)
             return False
         if route == ("POST", "/api/workspace/deploy"):
             await self._read_body(req, reader, writer, MAX_JSON_BODY)
@@ -453,9 +528,15 @@ class AdminServer:
         entry = self.sup.upload_tickets.pop(ticket, None)
         if entry is None or entry[0] < time.monotonic():
             raise AdminError(403, "this upload link has expired; start the upload again")
-        _, by, index_url = entry
-        await self._read_body(req, reader, writer, self.max_upload)
-        result = await self._op({"op": "job_deploy", "source": "upload", "by": by, "index_url": index_url}, body=req.body)
+        _, by, index_url, principal = entry
+        token = _TOKEN_PRINCIPAL.set(principal)
+        try:
+            async with self._uploads:
+                await self._read_body(req, reader, writer, self.max_upload)
+                result = await self._op({"op": "job_deploy", "source": "upload", "by": by,
+                                         "index_url": index_url}, body=req.body)
+        finally:
+            _TOKEN_PRINCIPAL.reset(token)
         writer.write(_json_response(200, result, keep_alive=keep_alive))
         await writer.drain()
         return keep_alive
@@ -481,7 +562,7 @@ class AdminServer:
         # Only the admin server sets forwarding headers: the dashboard trusts them for rate limits.
         headers = [(k, v) for k, v in req.headers.items() if not k.startswith(("x-forwarded-", "x-real-ip"))]
         headers.append(("x-forwarded-proto", scheme))
-        headers.append(("x-forwarded-for", req.peer))
+        headers.append(("x-forwarded-for", _client_ip(req.peer, req.headers, self.trusted_proxies)))
         rid = uuid.uuid4().hex
         dep.inflight += 1
         dep.drained.clear()
@@ -523,13 +604,25 @@ class AdminServer:
         from ._supervisor import MANAGEMENT_ERRORS
 
         try:
-            return await self.sup._mgmt_op(request, progress, body)
+            return await self.sup._mgmt_op(dict(request, _principal=_TOKEN_PRINCIPAL.get()), progress, body)
         except MANAGEMENT_ERRORS as exc:
-            raise AdminError(400, str(exc)) from None
+            raise AdminError(403 if str(exc).startswith("permission denied") else 400, str(exc)) from None
 
     async def _api(self, req: _Request) -> dict:
         q = req.query
+        if req.method == "POST" and req.path.startswith("/api/platform/"):
+            operations={"developer":"developer_manage","releases":"release_manage","catalog":"catalog_manage","explorer":"resource_explore","resources":"resource_manage","queues":"queue_manage","playground":"playground_request","cache":"cache_manage","rpc":"rpc_manage","access":"access_manage","previews":"preview_manage","workflows":"workflow_manage"}
+            operation=operations.get(req.path.removeprefix("/api/platform/"))
+            if operation is None: raise AdminError(404,"unknown platform feature")
+            fields=req.json()
+            if any(key in fields for key in ("op","t","_principal","operation","by")):
+                raise AdminError(400,"reserved request field")
+            return await self._op(dict(fields,op=operation))
+        if req.method=="GET" and req.path.startswith("/api/jobs/"):
+            return await self._op({"op":"job_poll","id":req.path.removeprefix("/api/jobs/"),"after":q.get("after",0)})
         match (req.method, req.path):
+            case ("GET", "/api/configuration"):
+                return await self._op({"op":"configuration_get","app":q.get("app")})
             case ("GET", "/api/session"):
                 return {"token": req.token_name, "url": self.sup.url, "version": _version(), "monaco": "/monaco/vs"}
             case ("GET", "/api/status"):
@@ -558,9 +651,28 @@ class AdminServer:
 
     # ------------------------------------------------------------ streams
 
+    def _require_deploy(self, req: _Request, app: str | None) -> None:
+        if req.token_name is None:
+            return
+        try:
+            self.sup.access.require("token:" + req.token_name, app or "*", "deploy")
+        except ValueError as exc:
+            raise AdminError(403, str(exc)) from None
+
+    def _require_any_deploy(self, req: _Request) -> None:
+        if req.token_name is None:
+            return
+        principal = "token:" + req.token_name
+        if self.sup.access.allowed(principal, "*", "deploy"):
+            return
+        if any(self.sup.access.allowed(principal, name, "deploy") for name in self.sup.user_apps()):
+            return
+        raise AdminError(403, "permission denied: deploy access to an application is required")
+
     async def _deploy(self, req: _Request, writer: asyncio.StreamWriter) -> None:
         if self.sup.dev:
             raise AdminError(400, "`hoshiko dev` serves the local project; use `hoshiko serve` for deployments")
+        self._require_any_deploy(req)
         work = self.sup.data.root / "uploads" / uuid.uuid4().hex
         try:
             project = await asyncio.to_thread(extract_project, req.body, work)
@@ -577,6 +689,9 @@ class AdminServer:
         app = body.get("app")
         from ._supervisor import ManagementError
 
+        if not isinstance(app, str):
+            raise AdminError(400, "give an application name")
+        self._require_deploy(req, app)
         try:
             ws = await asyncio.to_thread(self.sup._workspace, app)
         except ManagementError as exc:
@@ -592,7 +707,7 @@ class AdminServer:
         queue: asyncio.Queue = asyncio.Queue()
         stream = _Stream(writer)
         event(log, "admin deploy started", token=req.token_name, peer=req.peer, path=req.path)
-        task = asyncio.create_task(self.sup.deploy(project, opts, queue.put_nowait))
+        task = asyncio.create_task(self.sup.deploy(project, dict(opts,_principal="token:"+req.token_name), queue.put_nowait))
         client_gone = False
         while True:
             getter = asyncio.create_task(queue.get())
@@ -635,6 +750,8 @@ class AdminServer:
         q = req.query
         body = req.json() if req.method in ("PUT", "POST") else {}
         app = q.get("app") or body.get("app")
+        if req.method=="GET" and req.path.startswith("/api/jobs/"):
+            return await self._op({"op":"job_poll","id":req.path.removeprefix("/api/jobs/"),"after":q.get("after",0)})
         match (req.method, req.path):
             case ("GET", "/api/workspace"):
                 return await self._op({"op": "workspace_info", "app": app})
@@ -651,6 +768,8 @@ class AdminServer:
 
     async def _logs(self, req: _Request, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         app = req.query.get("app") or None
+        try: self.sup.access.require('token:'+req.token_name,app or '*','read')
+        except ValueError as exc: raise AdminError(403,str(exc)) from None
         if app is not None and app not in self.sup.apps:
             raise AdminError(404, f"application {app!r} is not active")
         queue = log_subscribe()
@@ -669,7 +788,7 @@ class AdminServer:
                     await stream.send({"t": "ping"})
                     continue
                 entry = getter.result()
-                if app is not None and entry.get("app", app) != app:
+                if app is not None and entry.get("app", app if self.sup.access.allowed("token:"+req.token_name,"*","admin") else None) != app:
                     continue
                 await stream.send({"t": "log", "entry": entry})
         finally:

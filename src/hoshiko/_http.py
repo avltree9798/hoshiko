@@ -9,6 +9,8 @@ from http import HTTPStatus
 
 from ._limits import Limits
 
+READ_TIMEOUT = 30.0
+
 HOP_BY_HOP = _HOP_BY_HOP = {
     "connection",
     "keep-alive",
@@ -131,13 +133,17 @@ class _Continue(Exception):
 
 async def read_request_with_continue(reader, writer, limits, scheme, default_host) -> ParsedRequest | None:
     try:
-        return await read_request(reader, limits, scheme, default_host)
+        return await asyncio.wait_for(read_request(reader, limits, scheme, default_host), READ_TIMEOUT)
+    except asyncio.TimeoutError:
+        raise HttpError(408, "request timed out") from None
     except _Continue as c:
         method, target, headers, keep_alive, length = c.args_
         writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
         await writer.drain()
         try:
-            body = await reader.readexactly(length)
+            body = await asyncio.wait_for(reader.readexactly(length), READ_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise HttpError(408, "request timed out") from None
         except asyncio.IncompleteReadError:
             raise HttpError(400, "incomplete body") from None
         host = next((v for k, v in headers if k.lower() == "host"), default_host)

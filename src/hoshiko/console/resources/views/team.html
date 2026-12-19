@@ -2,7 +2,7 @@
 {% set page = "team" %}
 {% block title %}Team · Hoshiko{% endblock %}
 {% block content %}
-<div class="head"><div><h1>Team</h1><div class="sub">Everyone here can deploy and manage every hoshi on this server.</div></div></div>
+<div class="head"><div><h1>Team</h1><div class="sub">Application access is enforced for dashboard actions and API tokens.</div></div></div>
 {% if session('status') %}<div class="okmsg">{{ session('status') }}</div>{% endif %}
 {% if new_link %}
 <div class="panel">
@@ -20,6 +20,13 @@
       <tr>
         <td>{{ m.name }}</td><td class="mono">{{ m.email }}</td><td>{{ m.role }}</td><td>{{ (m.created_at|string)[:16] }} UTC</td>
         <td>{% if user.is_owner and m.id != user.id %}
+          <button class="btn small" type="button" data-open-dialog="access-{{ m.id }}">Manage access</button>
+          <dialog class="config-dialog" id="access-{{ m.id }}"><form method="post" action="/team/members/{{ m.id }}/access">{{ csrf_field() }}
+            <div class="dialog-heading"><h2>Access for {{ m.name }}</h2><p class="hint">Replace this member's grants. Existing tokens are revoked when access changes.</p></div>
+            <div class="dialog-fields"><label for="app-{{ m.id }}">Application name, or * for all</label><input id="app-{{ m.id }}" name="application" value="*" required pattern="[a-z0-9*\-]+">
+            <label for="level-{{ m.id }}">Access level</label><select id="level-{{ m.id }}" name="capability"><option value="read">Read only</option><option value="deploy">Deploy & invoke</option><option value="manage">Manage application</option><option value="none">No access</option></select></div>
+            <div class="dialog-actions"><button class="btn" type="button" data-close-dialog>Cancel</button><button class="btn primary" type="submit">Save access</button></div>
+          </form></dialog>
           <form method="post" action="/team/members/{{ m.id }}/remove" class="inline">{{ csrf_field() }}<button class="btn small danger" type="submit">Remove</button></form>
         {% endif %}</td>
       </tr>
@@ -27,7 +34,7 @@
     </tbody>
   </table>
 </div>
-<div class="panel">
+{% if user.is_owner %}<div class="panel">
   <h2>Invite someone</h2>
   <form method="post" action="/team/invites" class="row">
     {{ csrf_field() }}
@@ -48,4 +55,5 @@
   </table>
   {% endif %}
 </div>
+{% endif %}
 {% endblock %}

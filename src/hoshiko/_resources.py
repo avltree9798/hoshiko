@@ -1,9 +1,7 @@
-"""KV namespaces, R2-style buckets and queues for one application.
+"""Server resource storage for independently identified KV, buckets, and queues.
 
-Everything lives under ``DATA_DIR/resources/<app_id>/``: ``resources.sqlite3`` holds KV pairs,
-bucket object metadata and queue messages; bucket object bodies are files under ``blobs/``.
-The supervisor owns one store per application and runs its operations on a worker thread, one
-at a time, so SQLite sees a single writer.
+Metadata lives in DATA_DIR/resources/resources.sqlite3; bucket bodies live in blobs/.
+Operations are serialized by the store lock and dispatched from worker threads.
 """
 
 from __future__ import annotations
@@ -56,6 +54,17 @@ class ResourceStore:
         self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.executescript(
             """
+            CREATE TABLE IF NOT EXISTS response_cache (
+                namespace TEXT, url TEXT, headers TEXT, expires REAL, body BLOB,
+                PRIMARY KEY(namespace,url)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS response_cache_expiry ON response_cache(expires);
+            CREATE TABLE IF NOT EXISTS rate_limits (
+                namespace TEXT NOT NULL, key TEXT NOT NULL, period INTEGER NOT NULL,
+                expires INTEGER NOT NULL, count INTEGER NOT NULL,
+                PRIMARY KEY (namespace, key, period)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS rate_limits_expiry ON rate_limits (expires);
             CREATE TABLE IF NOT EXISTS kv (
                 namespace TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL,
                 metadata TEXT, expiration REAL, PRIMARY KEY (namespace, key)
@@ -72,6 +81,8 @@ class ResourceStore:
             CREATE INDEX IF NOT EXISTS queue_ready ON queue (queue, visible_at);
             """
         )
+        if 'origin_queue' not in {r[1] for r in self.conn.execute('PRAGMA table_info(queue)')}:
+            self.conn.execute('ALTER TABLE queue ADD COLUMN origin_queue TEXT')
         self.lock = threading.Lock()
 
     def close(self) -> None:
@@ -104,6 +115,46 @@ class ResourceStore:
 
         return tx()
 
+    def cache_put(self,ns,args,body):
+        if len(body)>1024*1024: raise ResourceError("cached responses are limited to 1 MiB")
+        self.conn.execute("DELETE FROM response_cache WHERE expires<=?",(time.time(),))
+        self.conn.execute("INSERT OR REPLACE INTO response_cache VALUES (?,?,?,?,?)",(ns,args['url'],json.dumps(args['headers']),args['expires'],body))
+        return {},b''
+
+    def cache_get(self,ns,args,body):
+        row=self.conn.execute("SELECT headers,body FROM response_cache WHERE namespace=? AND url=? AND expires>?",(ns,args['url'],args.get('now',time.time()))).fetchone()
+        return ({"found":True,"headers":json.loads(row[0])},bytes(row[1])) if row else ({"found":False},b'')
+
+    def cache_delete(self,ns,args,body):
+        result=self.conn.execute("DELETE FROM response_cache WHERE namespace=? AND url=?",(ns,args['url']))
+        return {"deleted":result.rowcount>0},b''
+
+    def ratelimit_limit(self, ns: str, args: dict, body: bytes):
+        key = args.get("key")
+        if not isinstance(key, str) or not key or len(key.encode()) > 1024:
+            raise ResourceError("rate limit key must be a non-empty string of at most 1024 UTF-8 bytes")
+        limit, period = args.get("limit"), args.get("period")
+        if type(limit) is not int or not 1 <= limit <= 1_000_000_000 or type(period) is not int or period not in (10, 60):
+            raise ResourceError("invalid rate limit policy")
+        now = int(time.time())
+        expires = (now // period + 1) * period
+        with self._tx():
+            self.conn.execute("DELETE FROM rate_limits WHERE expires<=?", (now,))
+            row = self.conn.execute(
+                "SELECT count FROM rate_limits WHERE namespace=? AND key=? AND period=?", (ns, key, period)
+            ).fetchone()
+            if row is not None and row[0] >= limit:
+                return {"success": False}, b""
+            if row is None:
+                if self.conn.execute("SELECT count(*) FROM rate_limits").fetchone()[0] >= 100_000:
+                    raise ResourceError("rate limit key capacity reached")
+                self.conn.execute("INSERT INTO rate_limits VALUES (?, ?, ?, ?, 1)", (ns, key, period, expires))
+            else:
+                self.conn.execute(
+                    "UPDATE rate_limits SET count=count+1 WHERE namespace=? AND key=? AND period=?", (ns, key, period)
+                )
+        return {"success": True}, b""
+
     # ------------------------------------------------------------------ KV
 
     @staticmethod
@@ -120,7 +171,7 @@ class ResourceStore:
                                 (ns, key)).fetchone()
         if row is None or (row[2] is not None and row[2] <= time.time()):
             return {"found": False}, b""
-        return {"found": True, "metadata": json.loads(row[1]) if row[1] else None}, bytes(row[0])
+        return {"found": True, "metadata": json.loads(row[1]) if row[1] else None, "expiration": row[2]}, bytes(row[0])
 
     def kv_put(self, ns: str, args: dict, body: bytes):
         key = self._kv_key(args.get("key"))
@@ -347,7 +398,7 @@ class ResourceStore:
                                   [(now + d, i) for i, d in retried.items()])
             for i, dlq in dead.items():
                 if dlq:
-                    self.conn.execute("UPDATE queue SET queue=?, attempts=0, visible_at=? WHERE id=?", (dlq, now, i))
+                    self.conn.execute("UPDATE queue SET origin_queue=COALESCE(origin_queue,queue), queue=?, attempts=0, visible_at=? WHERE id=?", (dlq, now, i))
                 else:
                     self.conn.execute("DELETE FROM queue WHERE id=?", (i,))
 

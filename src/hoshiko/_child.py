@@ -12,6 +12,7 @@ import threading
 import time
 
 CONFIG_ENV = "HOSHIKO_CHILD_CONFIG"
+FDS_ENV = "HOSHIKO_CHILD_FDS"
 FAULTS_ENV = "HOSHIKO_TEST_FAULTS"
 
 
@@ -20,6 +21,24 @@ def load_config() -> dict:
     if not raw:
         raise SystemExit("hoshiko child started without configuration")
     return json.loads(raw)
+
+
+def load_fds() -> dict:
+    """The inherited socket and liveness descriptors (no secrets)."""
+    raw = os.environ.pop(FDS_ENV, None)
+    if not raw:
+        raise SystemExit("hoshiko child started without descriptors")
+    return json.loads(raw)
+
+
+def read_config(sock) -> dict:
+    """Read the child configuration over the private channel; secrets never enter the environment."""
+    from . import _protocol as proto
+
+    frame = proto.recv_frame(sock)
+    if frame is None or frame[0].get("t") != "config":
+        raise SystemExit("hoshiko child started without configuration")
+    return json.loads(frame[1])
 
 
 def faults() -> dict:

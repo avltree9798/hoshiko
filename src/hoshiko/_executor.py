@@ -34,8 +34,9 @@ from ._child import (
     faults,
     ignore_interrupts,
     import_target,
-    load_config,
+    load_fds,
     prepare_source,
+    read_config,
     setup_logging,
     watch_liveness,
 )
@@ -366,6 +367,9 @@ class Executor:
                 if inspect.isawaitable(result):
                     self.loop.run_until_complete(result)
                 response = Response(status=204)
+            elif request.method == "HOSHIKORPC":
+                from ._rpc import invoke_rpc
+                response = Response.json(invoke_rpc(slot.instance,request,self.loop))
             else:
                 response = slot.instance.fetch(request)
             if inspect.isawaitable(response):
@@ -451,11 +455,12 @@ class Executor:
 
 def main() -> None:
     global log
-    config = load_config()
+    fds = load_fds()
+    sock = socket.socket(fileno=fds["sock_fd"])
+    config = read_config(sock)
     log = setup_logging("executor")
     ignore_interrupts()
-    watch_liveness(config["liveness_fd"], log)
-    sock = socket.socket(fileno=config["sock_fd"])
+    watch_liveness(fds["liveness_fd"], log)
     prepare_source(config["source_dir"])
     executor = Executor(config, sock)
     try:

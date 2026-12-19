@@ -17,6 +17,9 @@ async def fetch(request: Request, env) -> Response:
     if request.headers.get("upgrade", "").lower() == "websocket":
         return hoshiko.websocket(echo, protocol="echo" if "echo" in request.headers.get(
             "sec-websocket-protocol", "") else None)
+    if path == "/limited":
+        result = await env.LIMITER.limit(key="integration-user")
+        return Response.json(result, status=200 if result.success else 429)
     if path == "/":
         return Response.text(f"{env.GREETING} {VERSION}")
     if path == "/secret":

@@ -34,6 +34,17 @@ def hoshiko_value(name: str, default: Any = None) -> Any:
     return env(name, default)
 
 
+def hoshiko_setting(name: str, default: Any = None) -> Any:
+    """A console var or secret only; security-relevant settings never come from the host shell."""
+    try:
+        from hoshiko import get_env
+
+        value = getattr(get_env(), name, None)
+    except RuntimeError:
+        value = None
+    return default if value is None else value
+
+
 class ServerError(Exception):
     """The server refused an operation; the message is safe to show."""
 

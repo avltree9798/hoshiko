@@ -40,18 +40,19 @@ function when(ts) {
   return d.toLocaleString();
 }
 
+let confirmationDialogId=0;
 function modal(title, text, confirmLabel, danger) {
-  return new Promise((resolve) => {
-    const close = (v) => { back.remove(); resolve(v); };
-    const back = h("div", { class: "modal-back", onclick: (e) => { if (e.target === back) close(false); } },
-      h("div", { class: "modal", role: "dialog", "aria-modal": "true" },
-        h("h2", {}, title),
-        h("p", {}, text),
-        h("div", { class: "actions" },
-          h("button", { class: `btn ${danger ? "danger" : "primary"}`, onclick: () => close(true) }, confirmLabel),
-          h("button", { class: "btn", onclick: () => close(false) }, "Cancel"))));
-    document.body.append(back);
-    back.querySelector("button").focus();
+  return new Promise(resolve=>{
+    const id=`confirmation-dialog-${++confirmationDialogId}`;
+    const dialog=h("dialog",{class:"config-dialog","aria-labelledby":id},
+      h("div",{class:"dialog-heading"},h("h2",{id},title),h("p",{class:"hint"},text)),
+      h("div",{class:"dialog-actions"},
+        h("button",{class:"btn",onclick:()=>dialog.close("cancel")},"Cancel"),
+        h("button",{class:`btn ${danger?"danger":"primary"}`,onclick:()=>dialog.close("confirm")},confirmLabel)));
+    const navigation=()=>dialog.close("cancel");
+    window.addEventListener("hashchange",navigation);
+    dialog.addEventListener("close",()=>{window.removeEventListener("hashchange",navigation);const accepted=dialog.returnValue==="confirm";dialog.remove();resolve(accepted);},{once:true});
+    document.body.append(dialog);dialog.showModal();dialog.querySelector("button").focus();
   });
 }
 
@@ -127,55 +128,130 @@ function errorBox(ex) { return h("div", { class: "error" }, ex.message || String
 function viewOverview() {
   const s = status;
   const deps = s.deployments || [];
-  const failed = deps.filter((d) => d.status === "failed").length;
-  const cards = apps().map((a) => {
-    const last = deps.filter((d) => d.app === a.name).at(-1);
-    return h("a", { class: "card", href: `#/app/${encodeURIComponent(a.name)}` },
-      h("div", { class: "name" }, a.name, badge(`v${a.version}`, "active")),
-      h("dl", { class: "kv" },
-        h("dt", {}, "Workers"), h("dd", {}, `${a.http_workers.length} HTTP, ${a.executors.length} kura`),
-        h("dt", {}, "In flight"), h("dd", {}, a.inflight_http),
-        h("dt", {}, "Routes"), h("dd", {}, a.routes.length ? a.routes.join(", ") : "default"),
-        h("dt", {}, "Latest build"), h("dd", {}, last ? `v${last.version} ${last.status}` : "—")));
-  });
+  const recent = [...deps].sort((a, b) => (b.created_at || 0) - (a.created_at || 0)).slice(0, 5);
+  const list = h("div", { class: "application-list" });
+  const count = h("span", { class: "hint", role: "status" });
+  const search = h("input", { type: "search", placeholder: "Search applications…", "aria-label": "Search applications", oninput: renderList });
+  const filter = h("select", { "aria-label": "Filter applications", onchange: renderList },
+    h("option", { value: "all" }, "All applications"), h("option", { value: "custom" }, "Custom routes"),
+    h("option", { value: "default" }, "Default URLs"));
+  const sort = h("select", { "aria-label": "Sort applications", onchange: renderList },
+    h("option", { value: "recent" }, "Last deployed"), h("option", { value: "name" }, "Name"));
+  function latest(app) { return deps.filter((d) => d.app === app.name).at(-1); }
+  function renderList() {
+    const query = search.value.trim().toLowerCase();
+    const matching = apps().filter((a) => `${a.name} ${a.routes.join(" ")} ${a.default_route || ""}`.toLowerCase().includes(query)
+      && (filter.value === "all" || (filter.value === "custom" ? a.routes.length > 0 : !a.routes.length)));
+    matching.sort((a, b) => sort.value === "name" ? a.name.localeCompare(b.name)
+      : (latest(b)?.created_at || 0) - (latest(a)?.created_at || 0) || a.name.localeCompare(b.name));
+    count.textContent = `${matching.length} application${matching.length === 1 ? "" : "s"}`;
+    list.replaceChildren(...matching.map((a) => {
+      const last = latest(a);
+      const base = `#/app/${encodeURIComponent(a.name)}`;
+      return h("article", { class: "application-row" },
+        h("div", { class: "application-main" },
+          h("span", { class: "app-mark", "aria-hidden": "true" }, "◇"),
+          h("div", { class: "application-identity" }, h("a", { class: "application-name", href: base }, a.name),
+            h("div", { class: "app-route" }, a.routes.length ? a.routes.join(", ") :
+              (a.default_url ? h("a", { href: a.default_url, target: "_blank", rel: "noopener noreferrer" }, a.default_url)
+                : a.default_route || "No route configured"))),
+          h("div", { class: "application-state" }, badge(`v${a.version} active`, "active"),
+            h("span", { class: "hint" }, last ? when(last.created_at) : "No build history"))),
+        h("div", { class: "application-footer" }, h("a", { href: `${base}/versions` }, "View deployments ↗"),
+          h("span", {}, `${a.http_workers.length} HTTP · ${a.executors.length} kura · ${a.inflight_http} in flight`)));
+    }));
+    if (!matching.length) list.append(h("div", { class: "panel quiet-state" },
+      h("h2", {}, "No applications match"), h("p", { class: "hint" }, "Try a different name, domain, or route filter.")));
+  }
+  const activity = recent.length ? h("div", { class: "activity-list" }, recent.map((d) =>
+    h("div", { class: "activity-item" },
+      h("span", { class: "activity-symbol", "aria-hidden": "true" }, "↗"),
+      h("div", { class: "activity-detail" }, h("a", { href: `#/app/${encodeURIComponent(d.app)}/versions` }, d.app),
+        h("div", { class: "hint" }, `Version ${d.version} · ${when(d.created_at)}`)), badge(d.status))))
+    : h("p", { class: "hint" }, "Deployment history will appear here after your first build.");
   shell("overview", [
-    header("Overview", s.url ? `Serving on ${s.url}` : "",
-      h("a", { class: "btn primary", href: "#/deploy" }, "Deploy a hoshi")),
-    h("div", { class: "stats" },
-      stat("Server", s.ready ? "Ready" : "Not ready"),
-      stat("Hoshi", apps().length),
-      stat("Versions built", deps.length),
-      stat("Failed builds", failed),
-      stat("Target", s.target)),
-    h("h2", {}, "Hoshi"),
-    cards.length ? h("div", { class: "grid" }, cards)
-      : h("div", { class: "panel empty" }, "No hoshi is active. Deploy one from the Deploy page or with ",
-        h("code", {}, "hoshiko deploy --remote"), "."),
+    h("div", { class: "workspace-bar" }, h("span", {}, "Workspace / Applications"),
+      badge(s.ready ? "Server ready" : "Server not ready", s.ready ? "active" : "failed")),
+    header("Applications", "Build and deploy Python applications with persistent state.",
+      h("a", { class: "btn primary", href: "#/deploy" }, "+ Create application")),
+    h("div", { class: "overview-columns" },
+      h("section", { "aria-label": "Applications" },
+        apps().length ? h("div", { class: "application-toolbar" }, search, filter, sort,
+          h("button", { class: "btn", "aria-label": "Refresh applications", onclick: route }, "↻")) : null,
+        apps().length ? count : null,
+        apps().length ? list : h("div", { class: "panel welcome" },
+          h("div", { class: "welcome-star", "aria-hidden": "true" }, "◇"),
+          h("h2", {}, "Deploy your first application"),
+          h("p", { class: "hint" }, "Upload a Python project to get a running hoshi with its own URL. Add databases, storage, and background jobs through bindings."),
+          h("a", { class: "btn primary", href: "#/deploy" }, "Create application"),
+          h("p", { class: "hint" }, "Or deploy from your terminal:"),
+          h("pre", { class: "snippet" }, "hoshiko deploy --remote <server-url>"))),
+      h("aside", { class: "overview-aside", "aria-label": "Workspace details" },
+        h("section", { class: "panel runtime-panel" }, h("h2", {}, "Workspace details"),
+          h("dl", { class: "kv" }, h("dt", {}, "Base domain"), h("dd", { class: "mono" }, s.base_domain || "Not configured"),
+            h("dt", {}, "Platform"), h("dd", { class: "mono" }, s.target || "Unknown"),
+            h("dt", {}, "Applications"), h("dd", {}, apps().length),
+            h("dt", {}, "Processes"), h("dd", {}, apps().reduce((n, a) => n + a.http_workers.length + a.executors.length, 0))),
+          h("p", { class: "hint runtime-note" }, "Default application URLs use the base domain configured on your server.")),
+        h("section", { class: "panel" }, h("h2", {}, "Recent deployments"), activity)))
   ]);
+  renderList();
 }
 
 function stat(k, v) { return h("div", { class: "stat" }, h("div", { class: "k" }, k), h("div", { class: "v" }, v)); }
 
+function canApp(app, capability) { return status?.is_admin || !status?.capabilities || (status.capabilities[app.name] || []).includes(capability); }
+
 // ------------------------------------------------------------------ application
 
 function viewApp(name, tab) {
+  tab=tab?.split("?")[0];
   const app = apps().find((a) => a.name === name);
   if (!app) {
     shell("", [header(name), h("div", { class: "panel empty" }, "This hoshi is not active.")]);
     return;
   }
-  const tabs = [["versions", "Versions"], ["code", "Code"], ["secrets", "Secrets"], ["database", "Database"],
-    ["schedules", "Schedules"], ["config", "Configuration"]];
-  tab = tabs.some(([k]) => k === tab) ? tab : "versions";
+  let tabs = [["overview", "Overview"], ["metrics", "Metrics"], ["versions", "Releases"], ["code", "Code"], ["secrets", "Variables & secrets"], ["resources", "Resources"], ["queues", "Queues"], ["playground", "Playground"],
+    ["schedules", "Schedules"], ["previews", "Previews"], ["workflows", "Workflows"], ["developer", "Developer"], ["config", "Settings"]];
+  const required = {code:"deploy",secrets:"secrets",playground:"invoke",schedules:"invoke",previews:"preview",workflows:"workflow",config:"settings"};
+  tabs = tabs.filter(([key]) => !required[key] || canApp(app,required[key]));
+  if (["storage", "database", "cache", "rpc"].includes(tab)) tab = "resources";
+  tab = tabs.some(([k]) => k === tab) ? tab : "overview";
   const body = h("div");
   shell(`app:${name}`, [
+    h("div", { class: "workspace-bar" }, h("a", { href: "#/" }, "Applications"), h("span", {}, `/ ${name}`)),
     header(name, `Version ${app.version} active`,
+      app.default_url ? h("a", { class: "btn primary", href: app.default_url, target: "_blank", rel: "noopener noreferrer" }, "Visit ↗") : null,
       h("a", { class: "btn", href: `#/logs/${encodeURIComponent(name)}` }, "Live logs")),
     h("div", { class: "tabs" }, tabs.map(([k, label]) =>
       h("button", { class: `tab${k === tab ? " on" : ""}`, onclick: () => { location.hash = `#/app/${encodeURIComponent(name)}/${k}`; } }, label))),
     body,
   ]);
-  ({ versions: tabVersions, code: tabCode, secrets: tabSecrets, database: tabDatabase, schedules: tabSchedules, config: tabConfig })[tab](app, body);
+  ({ developer: tabDeveloper, overview: tabOverview, metrics: tabMetrics, versions: tabVersions, code: tabCode, secrets: tabSecrets, database: tabDatabase, resources: tabResources, previews: tabPreviews, workflows: tabWorkflows, storage: tabStorage, queues: tabQueues, playground: tabPlayground, schedules: tabSchedules, config: tabConfig })[tab](app, body);
+}
+
+function tabOverview(app, body) {
+  const bindings = Object.entries(app.bindings || {}).flatMap(([kind, values]) =>
+    Object.entries(values).map(([name, target]) => ({ kind, name, target })));
+  const bindingLabels = { databases: "Database", kura: "Kura", stores: "Store", buckets: "Bucket", queues: "Queue", links: "Service link", ratelimits: "Rate limiter" };
+  const routeNames = app.routes.length ? app.routes : [app.default_route || "No route configured"];
+  body.append(
+    h("section", { class: "panel topology", "aria-label": "Application routes and bindings" },
+      h("div", { class: "topology-node" }, h("h2", {}, "Domains & routes"),
+        routeNames.map((name) => h("div", { class: "topology-item mono" }, name))),
+      h("div", { class: "topology-node topology-app" }, h("h2", {}, "◇ ", app.name), badge("Active", "active"),
+        h("p", { class: "hint" }, `Version ${app.version}`),
+        h("a", { href: `#/logs/${encodeURIComponent(app.name)}` }, "View live logs →")),
+      h("div", { class: "topology-node" }, h("h2", {}, "Bindings ", h("span", { class: "hint" }, bindings.length)),
+        bindings.length ? bindings.map(({kind, name, target}) => h("div", { class: "topology-item" },
+          h("span", { class: "hint" }, bindingLabels[kind] || kind), h("div", { class: "mono" }, name),
+          h("div", { class: "hint binding-target" }, typeof target === "string" ? target : `${target.simple.limit} / ${target.simple.period}s`)))
+          : h("p", { class: "hint" }, "No bindings configured. Add resources to hoshi.toml and deploy."))),
+    h("div", { class: "stats" }, stat("HTTP workers", app.http_workers.length), stat("Kura executors", app.executors.length),
+      stat("Requests in flight", app.inflight_http), stat("Resource bindings", bindings.length)),
+    h("div", { class: "panel" }, h("div", { class: "section-head" }, h("h2", {}, "Configuration"),
+      h("a", { href: `#/app/${encodeURIComponent(app.name)}/config` }, "View settings →")),
+      h("p", { class: "hint" }, `${app.vars.length} variable${app.vars.length === 1 ? "" : "s"} · ${app.secrets.length} secret${app.secrets.length === 1 ? "" : "s"} · ${app.crons.length} cron trigger${app.crons.length === 1 ? "" : "s"}`)));
 }
 
 // ------------------------------------------------------------------ code editor
@@ -236,6 +312,19 @@ async function makeEditor(host, onChange, onSave) {
   };
 }
 
+function codeExplorerIcon(kind,expanded=false) {
+  const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg");
+  for(const [key,value] of Object.entries({viewBox:"0 0 20 20",width:16,height:16,fill:"none","aria-hidden":"true",class:`code-icon code-icon-${kind}`}))svg.setAttribute(key,value);
+  const paths={folder:expanded?"M2.5 6V4.5h5L9 6h8.5v2M2.5 8h15l-2 8h-13l-1-6Z":"M2 6V4h5l2 2h9v10H2Z",chevron:expanded?"m6 8 4 4 4-4":"m8 6 4 4-4 4",new:"M5 2h7l4 4v4M12 2v5h4M9 17H5V2M14 12v6m-3-3h6",collapse:"M7 3h10v10M3 7h10v10H3ZM6 12h4",lock:"M6 9V6a4 4 0 0 1 8 0v3M4 9h12v9H4ZM10 12v3",file:"M5 2h7l4 4v12H5ZM12 2v5h4"};
+  const path=document.createElementNS(ns,"path");path.setAttribute("d",paths[kind]||paths.file);path.setAttribute("stroke","currentColor");path.setAttribute("stroke-width","1.3");path.setAttribute("stroke-linejoin","round");path.setAttribute("stroke-linecap","round");svg.append(path);return svg;
+}
+function codeFileIcon(path) {
+  const extension=path.split(".").pop().toLowerCase();
+  const types={py:["python","py"],js:["javascript","JS"],ts:["typescript","TS"],html:["html","‹›"],css:["css","#"],sql:["sql","≡"],md:["markdown","M↓"],json:["json","{}"],lock:["lock","⌑"],toml:["config","⚙"]};
+  if(extension==="lock")return codeExplorerIcon("lock");
+  const type=types[extension];return type?h("span",{class:`code-type-icon code-type-${type[0]}`,"aria-hidden":"true"},type[1]):codeExplorerIcon("file");
+}
+
 async function tabCode(app, body) {
   const files = h("div", { class: "files" });
   const host = h("div", { class: "editor-host" }, h("p", { class: "hint pad" }, "Loading the editor…"));
@@ -245,6 +334,7 @@ async function tabCode(app, body) {
   const out = h("div", { class: "console", hidden: true });
   const saved = new Map(); // path -> last saved content
   const dirty = new Set();
+  const expandedFolders = new Set();
   let current = null;
   let ws = null;
 
@@ -269,14 +359,31 @@ async function tabCode(app, body) {
 
   function renderFiles() {
     if (!ws) return;
-    files.replaceChildren(
-      h("div", { class: "files-head" }, h("span", {}, "Files"),
-        h("button", { class: "btn small", onclick: () => newFile(), title: "New file" }, "+ New")),
-      ...ws.files.map((f) => h("button", {
-        class: `file${f.path === current ? " on" : ""}`,
-        title: f.path,
-        onclick: () => open(f.path),
-      }, f.path, dirty.has(f.path) ? h("span", { class: "dirty" }, "●") : null)));
+    const tree={children:new Map()};
+    for(const file of ws.files.filter(f=>!/^(hoshi|worker)\.toml$/.test(f.path))){
+      const parts=file.path.split("/");let parent=tree;
+      parts.forEach((name,index)=>{
+        if(!parent.children.has(name))parent.children.set(name,{name,path:parts.slice(0,index+1).join("/"),folder:index<parts.length-1,children:new Map()});
+        parent=parent.children.get(name);
+      });
+    }
+    function renderNodes(parent,depth){
+      return [...parent.children.values()].sort((a,b)=>Number(b.folder)-Number(a.folder)||a.name.localeCompare(b.name)).map(node=>{
+        if(!node.folder)return h("button",{class:`file${node.path===current?" on":""}`,title:node.path,style:`--tree-depth:${depth}`,onclick:()=>open(node.path)},
+          h("span",{class:"tree-chevron tree-chevron-spacer","aria-hidden":"true"}),codeFileIcon(node.path),h("span",{class:"file-label"},node.name),dirty.has(node.path)?h("span",{class:"dirty","aria-label":"Unsaved changes"},"●"):null);
+        const expanded=expandedFolders.has(node.path);
+        const dirtyChildren=[...dirty].some(path=>path.startsWith(node.path+"/"));
+        const button=h("button",{class:"file code-folder",title:node.path,style:`--tree-depth:${depth}`,"aria-expanded":String(expanded),onclick:()=>{
+          if(expandedFolders.has(node.path))expandedFolders.delete(node.path);else expandedFolders.add(node.path);
+          renderFiles();[...files.querySelectorAll("button[aria-expanded]")].find(el=>el.title===node.path)?.focus();
+        }},h("span",{class:"tree-chevron","aria-hidden":"true"},codeExplorerIcon("chevron",expanded)),codeExplorerIcon("folder",expanded),h("span",{class:"file-label"},node.name),dirtyChildren?h("span",{class:"dirty","aria-label":"Contains unsaved changes"},"●"):null);
+        return h("div",{class:"code-tree-group"},button,expanded?h("div",{role:"group","aria-label":node.path,class:"code-tree-children",style:`--guide-depth:${depth}`},renderNodes(node,depth+1)):null);
+      });
+    }
+    files.replaceChildren(h("div",{class:"files-head"},h("span",{class:"explorer-caption"},"Explorer"),
+      h("div",{class:"code-tree-tools"},h("button",{class:"code-tool",onclick:()=>newFile(),title:"New file","aria-label":"New file"},codeExplorerIcon("new")),h("button",{class:"code-tool",title:"Collapse folders","aria-label":"Collapse all folders",onclick:()=>{expandedFolders.clear();renderFiles();}},codeExplorerIcon("collapse")))),
+      h("div",{class:"code-tree-project"},h("span",{},app.name),h("span",{class:"code-tree-count"},String(ws.files.filter(f=>!/^(hoshi|worker)\.toml$/.test(f.path)).length))),
+      h("div",{class:"code-tree","aria-label":"Source files"},renderNodes(tree,0)));
   }
 
   async function load() {
@@ -287,7 +394,7 @@ async function tabCode(app, body) {
         h("button", { class: "btn small", onclick: () => reset() }, `Load version ${ws.active_version}`)) : "");
       renderFiles();
       if (current === null) {
-        const first = ws.files.find((f) => /^(hoshi|worker)\.toml$/.test(f.path)) || ws.files[0];
+        const first = ws.files.find((f) => /\.py$/.test(f.path)) || ws.files.find((f) => !/^(hoshi|worker)\.toml$/.test(f.path));
         if (first) open(first.path);
       }
     } catch (ex) { msg.replaceChildren(errorBox(ex)); }
@@ -300,6 +407,7 @@ async function tabCode(app, body) {
         saved.set(path, r.content);
       }
       current = path;
+      const parents=path.split("/");for(let i=1;i<parents.length;i++)expandedFolders.add(parents.slice(0,i).join("/"));
       title.textContent = path;
       editor.open(path, saved.get(path));
       saveBtn.disabled = !dirty.has(path);
@@ -326,6 +434,7 @@ async function tabCode(app, body) {
   async function newFile() {
     const path = await prompt("New file", "Path inside the project, for example app/routes.py");
     if (!path) return;
+    if (/^(hoshi|worker)\.toml$/.test(path)) { msg.replaceChildren(errorBox(new Error("Manage application configuration in Settings."))); return; }
     try {
       await apiJson("PUT", "/workspace/file", { json: { app: app.name, path, content: "" } });
       saved.set(path, "");
@@ -411,78 +520,9 @@ function prompt(title, hint) {
   });
 }
 
-function tabVersions(app, body) {
-  const deps = (status.deployments || []).filter((d) => d.app === app.name).reverse();
-  const msg = h("div");
-  const rows = deps.map((d) => {
-    const canRoll = d.kind === "build" && d.status === "ready";
-    return h("tr", {},
-      h("td", {}, h("strong", {}, `v${d.version}`)),
-      h("td", {}, badge(d.status)),
-      h("td", {}, d.kind),
-      h("td", {}, when(d.created_at)),
-      h("td", { class: "hint" }, d.error || ""),
-      h("td", {}, canRoll ? h("button", {
-        class: "btn small",
-        onclick: async (e) => {
-          const ok = await modal(`Activate version ${d.version}?`,
-            `${app.name} switches from version ${app.version} to version ${d.version} without downtime. ` +
-            "You can switch back at any time.", "Activate");
-          if (!ok) return;
-          e.target.disabled = true;
-          try {
-            await apiJson("POST", "/rollback", { json: { app: app.name, version: d.version } });
-            await refresh();
-            route();
-          } catch (ex) { msg.replaceChildren(errorBox(ex)); e.target.disabled = false; }
-        },
-      }, "Activate") : null));
-  });
-  body.append(h("div", { class: "panel" }, h("h2", {}, "Versions"),
-    h("p", { class: "hint" }, "Every deploy builds a new version with its own virtual environment. Activating an earlier version is a rollback."),
-    h("table", {}, h("thead", {}, h("tr", {}, ["Version", "Status", "Kind", "Built", "Error", ""].map((t) => h("th", {}, t)))),
-      h("tbody", {}, rows)), msg));
-}
+function tabVersions(app,body) { return tabReleases(app,body); }
 
-async function tabSecrets(app, body) {
-  const list = h("div", {}, h("p", { class: "hint" }, "Loading…"));
-  const msg = h("div");
-  const name = h("input", { type: "text", placeholder: "API_KEY", autocomplete: "off", spellcheck: "false" });
-  const value = h("textarea", { placeholder: "value", autocomplete: "off", spellcheck: "false", rows: 3 });
-  async function load() {
-    try {
-      const r = await apiJson("GET", "/secrets", { query: { app: app.name } });
-      list.replaceChildren(r.secrets.length ? h("table", {}, h("tbody", {}, r.secrets.map((s) =>
-        h("tr", {}, h("td", { class: "mono" }, s), h("td", { style: null }, h("button", {
-          class: "btn small danger",
-          onclick: async () => {
-            if (!await modal(`Delete secret ${s}?`, `${app.name} restarts without it.`, "Delete", true)) return;
-            try { await apiJson("DELETE", "/secrets", { query: { app: app.name, name: s } }); load(); }
-            catch (ex) { msg.replaceChildren(errorBox(ex)); }
-          },
-        }, "Delete")))))) : h("p", { class: "empty" }, "No secrets yet."));
-    } catch (ex) { list.replaceChildren(errorBox(ex)); }
-  }
-  const form = h("form", {
-    onsubmit: async (e) => {
-      e.preventDefault();
-      const btn = form.querySelector("button");
-      btn.disabled = true;
-      try {
-        await apiJson("PUT", "/secrets", { json: { app: app.name, name: name.value.trim(), value: value.value } });
-        msg.replaceChildren(h("div", { class: "okmsg" }, `Saved ${name.value.trim()}. ${app.name} restarted with the new value.`));
-        name.value = ""; value.value = "";
-        load();
-      } catch (ex) { msg.replaceChildren(errorBox(ex)); }
-      btn.disabled = false;
-    },
-  }, h("label", {}, "Name"), name, h("label", {}, "Value"), value,
-  h("div", { class: "actions" }, h("button", { class: "btn primary", type: "submit" }, "Save secret"),
-    h("span", { class: "hint" }, "Values are never shown again after saving.")));
-  body.append(h("div", { class: "panel" }, h("h2", {}, "Secrets"), list),
-    h("div", { class: "panel" }, h("h2", {}, "Add or replace a secret"), form, msg));
-  load();
-}
+function tabSecrets(app,body) { return tabEnvironment(app,body); }
 
 function tabDatabase(app, body) {
   const dbs = Object.entries(app.bindings.databases);
@@ -542,24 +582,7 @@ function tabSchedules(app, body) {
         : h("p", { class: "empty" }, "This hoshi consumes no queues.")));
 }
 
-function tabConfig(app, body) {
-  const chips = (items) => items.length ? h("div", { class: "chips" }, items.map((i) => h("span", { class: "chip" }, i)))
-    : h("span", { class: "hint" }, "none");
-  const map = (o) => chips(Object.entries(o).map(([k, v]) => `${k} → ${v}`));
-  const b = app.bindings;
-  body.append(h("div", { class: "panel" }, h("h2", {}, "Configuration"),
-    h("dl", { class: "kv" },
-      h("dt", {}, "Routes"), h("dd", {}, chips(app.routes)),
-      h("dt", {}, "Variables"), h("dd", {}, chips(app.vars)),
-      h("dt", {}, "Secrets"), h("dd", {}, chips(app.secrets)),
-      h("dt", {}, "Databases"), h("dd", {}, map(b.databases)),
-      h("dt", {}, "Kura"), h("dd", {}, map(b.kura)),
-      h("dt", {}, "Stores"), h("dd", {}, map(b.stores)),
-      h("dt", {}, "Buckets"), h("dd", {}, map(b.buckets)),
-      h("dt", {}, "Queues"), h("dd", {}, map(b.queues)),
-      h("dt", {}, "Links"), h("dd", {}, map(b.links)),
-      h("dt", {}, "Processes"), h("dd", { class: "mono" }, `HTTP ${app.http_workers.join(", ") || "—"} · kura ${app.executors.join(", ") || "—"}`))));
-}
+function tabConfig(app, body) { return tabSettings(app, body); }
 
 // ------------------------------------------------------------------ deploy
 
@@ -662,6 +685,7 @@ async function route() {
   try {
     if (parts[0] !== "logs" && parts[0] !== "deploy") await refresh();
     if (parts[0] === "app" && parts[1]) viewApp(parts[1], parts[2]);
+    else if (parts[0] === "resources") await viewResources(parts[1] || "",parts[2] || "",parts[3] || "data");
     else if (parts[0] === "deploy") viewDeploy();
     else if (parts[0] === "logs") viewLogs(parts[1] || "");
     else viewOverview();

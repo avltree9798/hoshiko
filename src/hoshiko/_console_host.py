@@ -120,12 +120,12 @@ class LogRing:
             entry = await queue.get()
             self.entries.append((next(self.seq), entry))
 
-    def since(self, after: int, app: str | None, limit: int = 500) -> dict:
+    def since(self, after: int, app: str | None, limit: int = 500, *, strict_app: bool = False) -> dict:
         """Entries numbered after ``after``. ``after`` 0 means "just opened": the newest ``limit`` entries."""
 
         def wanted(entry: dict) -> bool:
             if app:
-                return entry.get("app", app) == app
+                return entry.get("app", None if strict_app else app) == app
             return entry.get("app") != CONSOLE_APP  # the console's own requests would drown everything else
 
         if not self.entries:

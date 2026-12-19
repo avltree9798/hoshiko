@@ -22,6 +22,9 @@ from ._sdk import (
     websocket,
 )
 
+from ._rpc import rpc
+from ._workflows import Workflow, WorkflowStep
+
 from ._bindings import (
     BindingError,
     D1Result,
@@ -30,6 +33,7 @@ from ._bindings import (
     PreparedStatement,
     Queue,
     R2Bucket,
+    RateLimiter,
     R2Object,
     R2ObjectBody,
     Service,
@@ -46,6 +50,9 @@ from ._env import get_env, in_hoshiko, storage_path
 __version__ = "0.1.0.dev0"
 
 __all__ = [
+    "rpc",
+    "Workflow",
+    "WorkflowStep",
     "BindingError",
     "ExecutionContext",
     "KVNamespace",
@@ -53,6 +60,7 @@ __all__ = [
     "MessageBatch",
     "Queue",
     "R2Bucket",
+    "RateLimiter",
     "R2Object",
     "R2ObjectBody",
     "ScheduledEvent",

@@ -8,3 +8,5 @@ dist/
 .hoshiko/
 .dev.vars
 src/hoshiko/console/.env
+
+/.env

@@ -117,6 +117,17 @@ class Remote:
         """Run a management-socket style request against the admin API."""
         op = request["op"]
         app = request.get("app")
+        if op=='developer_manage':
+            return self.call('POST','/api/platform/developer',payload={k:v for k,v in request.items() if k!='op'})
+        if op=='release_manage':
+            return self.call('POST','/api/platform/releases',payload={k:v for k,v in request.items() if k!='op'})
+        if op in ('catalog_manage','resource_explore'):
+            feature='catalog' if op=='catalog_manage' else 'explorer'
+            return self.call('POST','/api/platform/'+feature,payload={k:v for k,v in request.items() if k!='op'})
+        if op == "job_poll":
+            return self.call("GET", "/api/jobs/"+str(request.get("id","")),query={"after":request.get("after",0)})
+        if op == "configuration_get":
+            return self.call("GET", "/api/configuration", query={"app":app})
         if op == "status":
             return self.call("GET", "/api/status")
         if op == "deploy":

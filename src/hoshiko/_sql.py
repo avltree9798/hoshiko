@@ -64,6 +64,7 @@ class Authorizer:
 
     def __init__(self):
         self.app_mode = False
+        self.read_only = False
         self.last_denial: str | None = None
 
     def _deny(self, reason: str) -> int:
@@ -73,6 +74,13 @@ class Authorizer:
     def __call__(self, action, arg1, arg2, dbname, trigger):
         if not self.app_mode:
             return sqlite3.SQLITE_OK
+        if self.read_only:
+            if action == sqlite3.SQLITE_PRAGMA:
+                name=(arg1 or '').lower()
+                if name not in _ALLOWED_PRAGMAS or (arg2 is not None and name not in _TABLE_ARG_PRAGMAS):
+                    return self._deny('read-only database grant forbids writes')
+            elif action not in (sqlite3.SQLITE_SELECT,sqlite3.SQLITE_READ,sqlite3.SQLITE_FUNCTION,sqlite3.SQLITE_RECURSIVE):
+                return self._deny('read-only database grant forbids writes')
         if action in _DENY_ALWAYS:
             return self._deny("transaction control and ATTACH/DETACH are managed by Hoshiko")
         if action == sqlite3.SQLITE_PRAGMA:

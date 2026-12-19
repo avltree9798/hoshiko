@@ -84,6 +84,13 @@ class _JsonFormatter(logging.Formatter):
         fields = getattr(record, "fields", None)
         if fields:
             entry.update(fields)
+        from ._trace_context import TRACE,APP,REQUEST,VERSION
+        if APP.get():entry.setdefault('app',APP.get())
+        if REQUEST.get():entry.setdefault('request_id',REQUEST.get())
+        if VERSION.get():entry.setdefault('version',VERSION.get())
+        context=TRACE.get()
+        if context:
+            entry.setdefault('trace_id',context.get('trace_id'));entry.setdefault('span_id',context.get('span_id'))
         if record.exc_info:
             entry["exc"] = self.formatException(record.exc_info)
         return json.dumps(entry, default=str, ensure_ascii=False)

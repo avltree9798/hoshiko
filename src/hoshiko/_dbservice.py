@@ -22,7 +22,7 @@ from pathlib import Path
 
 from . import _migrations as migrations
 from . import _protocol as proto
-from ._child import faults, ignore_interrupts, load_config, setup_logging, watch_liveness
+from ._child import faults, ignore_interrupts, load_fds, read_config, setup_logging, watch_liveness
 from ._limits import Limits
 from ._log import event
 from ._sql import Authorizer
@@ -213,6 +213,7 @@ class Database:
         try:
             for st in statements:
                 params = [decode_value(v) for v in st["params"]]
+                self.auth.read_only = bool(header.get("read_only"))
                 self.auth.app_mode = True
                 self.auth.last_denial = None
                 try:
@@ -237,6 +238,7 @@ class Database:
                     raise QueryFailure(self.auth.last_denial or str(exc)) from exc
                 finally:
                     self.auth.app_mode = False
+                    self.auth.read_only = False
         except (QueryFailure, TypeError, ValueError, OverflowError) as exc:
             conn.set_progress_handler(None, 0)
             try:
@@ -295,6 +297,17 @@ class Database:
 
     # ------------------------------------------------------------ backup and restore
 
+    def fingerprint(self):
+        import hashlib
+        conn=self._open()
+        if conn.execute('PRAGMA page_count').fetchone()[0]*conn.execute('PRAGMA page_size').fetchone()[0]>256*1024*1024:raise ValueError('database exceeds 256 MiB snapshot limit')
+        digest=hashlib.sha256();size=0
+        for line in conn.iterdump():
+            raw=line.encode();size+=len(raw)
+            if size>512*1024*1024:raise ValueError('database logical snapshot exceeds 512 MiB')
+            digest.update(raw);digest.update(b'\n')
+        return digest.hexdigest()
+
     def backup(self, dest: str) -> None:
         conn = self._open()
         tmp = f"{dest}.tmp-{os.getpid()}"
@@ -323,6 +336,8 @@ class Database:
             raise ValueError(f"backup is not a valid Hoshiko database: {exc}") from exc
         finally:
             check.close()
+        # A restore copy may target a new, unbound resource whose directory is absent.
+        self.path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
         # Drain is implicit (this runs on the database's own queue). Close and replace.
         self._close()
         tmp = f"{self.path}.restore-{os.getpid()}"
@@ -429,13 +444,21 @@ class Service:
             self.reply(call_id, outcome, error, result)
             return
         try:
-            if kind == "migrate":
+            if kind == 'schema_state':
+                import hashlib,json
+                conn=db._open()
+                schema=conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE name NOT LIKE '_hoshiko_%' ORDER BY type,name").fetchall()
+                state={'schema_digest':hashlib.sha256(json.dumps(schema).encode()).hexdigest(),'ledger':migrations.read_ledger(conn)}
+                self.reply(call_id,'committed',result={'state':state})
+            elif kind == "migrate":
                 applied = db.migrate(header["migrations"], header.get("dry_run", False))
                 self.reply(call_id, "committed", result={"applied": applied})
             elif kind == "backup":
+                if header.get('bounded'):db.fingerprint()
                 db.backup(header["dest"])
-                self.reply(call_id, "committed", result={})
+                self.reply(call_id, "committed", result={'fingerprint':db.fingerprint()} if header.get('bounded') else {})
             elif kind == "restore":
+                if header.get('expected_fingerprint') is not None and db.fingerprint()!=header['expected_fingerprint']:raise ValueError('resource changed after the restore plan; prepare a new plan')
                 applied = db.restore(header["src"], header["migrations"])
                 self.reply(call_id, "committed", result={"applied": applied})
             elif kind == "close":
@@ -450,11 +473,12 @@ class Service:
 
 def main() -> None:
     global log
-    config = load_config()
+    fds = load_fds()
+    sock = socket.socket(fileno=fds["sock_fd"])
+    config = read_config(sock)
     log = setup_logging("dbservice")
     ignore_interrupts()
-    watch_liveness(config["liveness_fd"], log)
-    sock = socket.socket(fileno=config["sock_fd"])
+    watch_liveness(fds["liveness_fd"], log)
     service = Service(config, sock)
     proto.send_frame(sock, {"t": "ready", "ok": True, "pid": os.getpid()})
     try:

@@ -306,6 +306,68 @@ hoshi = "auth"                 # another hoshi on this host
 | `Response.stream(async_iterable)` | Chunked response, for server-sent events and large bodies. |
 | `return hoshiko.websocket(handler)` | Accept a WebSocket upgrade; `async def handler(ws)`: `async for msg in ws`, `await ws.send(...)`, `await ws.close()`. |
 
+### Default application URLs
+
+Applications without explicit `routes` receive `<app-name>.<base-domain>`. Set the server's base
+domain in a `.env` file in the directory where you start `hoshiko serve` (or `hoshiko dev`):
+
+```dotenv
+HOSHIKO_BASE_DOMAIN=localhost
+```
+
+For example, `notes` is available at `http://notes.localhost:8787` with the default listen port.
+The dashboard displays the full generated address, including the actual port used locally.
+For public hosting:
+
+```dotenv
+HOSHIKO_BASE_DOMAIN=apps.example.com
+HOSHIKO_PUBLIC_URL=https://apps.example.com
+```
+
+This produces `https://notes.apps.example.com`, without the internal listener port. Public domains
+use HTTPS by default; `HOSHIKO_PUBLIC_URL` optionally sets the public scheme and port and must match
+the base domain. Point wildcard DNS (`*.apps.example.com`) to your server and configure your HTTPS
+proxy/certificate for that wildcard, preserving the request's Host header. These settings configure
+routing and links; they do not provision DNS or certificates.
+
+Environment variables override `.env`; restart the server to apply changes. The server reads only
+these routing settings from `.env`, without injecting its contents into app environments. See
+`.env.example`. Explicit exact and wildcard routes take priority over generated addresses, followed
+by an explicit `routes = ["*"]` catch-all. With multiple applications, unknown hosts return 404.
+A single app keeps accepting any host during local development; public `serve` instances require
+a matching host even with one app. Apps with explicit routes do not receive generated addresses.
+
+### Rate limiting
+
+Rate-limiting bindings enforce a fixed-window request budget across all HTTP workers of an
+application on one Hoshiko server:
+
+```toml
+[[ratelimits]]
+binding = "API_LIMITER"
+namespace_id = "api-v1"
+simple = { limit = 100, period = 60 }
+```
+
+```python
+result = await env.API_LIMITER.limit(key=authenticated_user_id)
+if not result.success:
+    return Response.text("Too many requests", status=429)
+```
+
+`limit` is a positive integer (up to one billion); `period` is 10 or 60 seconds. Keys must be
+non-empty strings of at most 1,024 UTF-8 bytes. Results support `.success` and `["success"]`.
+Choose a key from a trusted identity, such as an authenticated user or API token identifier.
+
+Counters are atomic and persist across deploys and server restarts until their window expires.
+Bindings with the same namespace and period within an application share counters, even when their
+thresholds differ; different applications are isolated. Windows align to Unix time boundaries,
+so traffic can burst on either side of a boundary. Denied calls do not consume budget.
+Expired counters are removed on the next limiter call. A server holds at most 100,000 live
+namespace/key/period counters; exceeding capacity raises `BindingError`, as do storage errors.
+This is a local, exact fixed-window limiter, with different scope and accuracy semantics from
+Cloudflare's distributed rate limiter. Limits are enforced when application code calls the binding.
+
 ### Tooling
 
 ```sh
@@ -372,7 +434,8 @@ and then activates:
 
 A crash before the switch recovers the old version and after it the new one. A failed build, import or
 migration leaves the current deployment serving. A data directory can serve several applications
-(each deployed separately); requests are routed by `routes`, and an app without routes takes the rest.
+(each deployed separately); requests are routed by `routes`, with `<app-name>.<base-domain>` as the
+default host for an application without routes.
 
 Migrations are `NNNN_description.sql` files. Each database's pending files apply in one transaction
 with its checksummed ledger. Editing an applied file fails validation. A database ahead of the code (a
@@ -394,7 +457,9 @@ hoshiko status --data-dir /srv/hoshiko             # every app, its version and 
 ```
 
 Give each application `routes = ["shop.example.com"]` in its manifest so requests reach it by host
-name; an application without routes receives every host no other app claims. Put a TLS-terminating
+name; an application without routes is reachable at `<app-name>.<base-domain>`. With several apps,
+unclaimed hosts return 404; use `routes = ["*"]` for an explicit catch-all. A single app remains
+reachable through any host in `hoshiko dev` or when the base domain is `localhost`. Put a TLS-terminating
 proxy (Caddy, nginx, a load balancer) in front and forward all hosts to Hoshiko's port.
 
 ### Dashboard and remote deploys
@@ -444,15 +509,19 @@ error and traceback are printed in the `hoshiko serve` output (and `hoshiko tail
 
 Once signed in:
 
-- **Overview**: server readiness and every hoshi with its version, pools and latest build.
-- **Versions**: each build with its status and error, and one-click activation of an earlier version
+- **Applications**: search and filter hoshi, visit their URLs, and open a routes-to-bindings overview.
+- **Deployments**: each build with its status and error, and one-click activation of an earlier version
   (rollback).
 - **Code**: edit the hoshi's files in the browser with Monaco, the editor of VS Code, then "Save all
   and deploy" to build them as a new version (see below).
-- **Secrets**: list, set and delete; values are never shown back.
-- **Database**: an SQL console for each database binding.
+- **Variables & secrets**: a searchable table with add, edit, replace and delete modals. Secret input is
+  masked by default and existing secret values are never returned. Variables are plain text.
+- **Resources**: storage browsers with metadata, TTLs and binary upload/download; response cache inspection; transactional Kura RPC; and an SQL console for each database binding.
 - **Schedules**: cron triggers with "Run now", and queue depths.
-- **Configuration**: routes, variables and bindings.
+- **Settings**: compact summaries and modal editors for runtime, routes, resource bindings, assets,
+  rate limits and cron triggers. "Download hoshi.toml" exports the deployed configuration without secret values.
+- **Metrics**: HTTP request counts, 5xx error rate, mean duration, approximate P99, traffic charts and
+  status/version breakdowns. Filter by deployment and the last hour, 6 hours or 24 hours.
 - **Live logs**: the `hoshiko tail` stream, filterable by hoshi and text.
 - **Deploy**: drop a `.tar.gz` or `.zip` of a project (with `hoshi.toml` at its top level).
 
@@ -462,6 +531,20 @@ changes only that copy. Deploying it runs the usual build, validation and zero-d
 broken edit fails the build and the current version keeps serving, and every editor deploy is a
 version you can roll back. If the hoshi is later deployed from somewhere else, the editor says so and
 offers to load the active version's source. Files over 1 MiB and binary files are not editable.
+
+Application manifests are hidden in the code editor; use Settings to change configuration. Settings
+changes build a new version from the active source, without publishing pending code-editor changes.
+They are validated like CLI deploys, leave the previous version active if the build fails, and reject
+updates based on an outdated version. An unchanged editor manifest is brought forward after a successful
+settings deploy while code edits are preserved. Download the deployed `hoshi.toml` into your local
+project and commit it to keep dashboard changes in sync with source control. App names are fixed
+identifiers; runtime fields and bindings are editable, and stored data is retained when bindings are removed.
+
+Metrics are stored in `metrics.sqlite3` as minute rollups, retained for 24 hours and flushed every two
+seconds (also on reads and clean shutdown). An abrupt crash may lose the last unflushed metrics. They
+collect application ID, version, response status and duration histograms, without request URLs, headers
+or bodies. Durations include response streaming; P99 is a histogram upper-bound estimate. WebSockets,
+internal service calls, CPU time and startup time are not included.
 
 Monaco is bundled with Hoshiko (`src/hoshiko/dashboard/monaco`), so the editor needs no internet
 access and the dashboard loads nothing from other sites. To upgrade it, change `MONACO_VERSION` in
@@ -476,11 +559,11 @@ they stay local commands.
 
 Security:
 
-- A token is full control of the server: it can deploy code that runs as the server's user. Create one
-  per person or CI job, and revoke it with `hoshiko token revoke NAME` (`hoshiko token list` shows when
+- Existing unscoped operator tokens grant full control. New dashboard tokens can be scoped to
+  applications and capabilities. Create one per person or CI job, and revoke it with `hoshiko token revoke NAME` (`hoshiko token list` shows when
   each was last used). Only a SHA-256 digest of each token is stored.
-- Dashboard accounts can also deploy code. Give accounts and tokens only to people and automation
-  you trust with the service user's privileges. Run mutually untrusted applications in separate
+- Owners can grant per-application access through Team. Any grant that permits deploying or editing
+  application code should go only to people and automation trusted with the service user's privileges. Run mutually untrusted applications in separate
   OS-isolated instances with separate data directories.
 - The admin server refuses a non-loopback address without TLS. Either give it a certificate
   (`--admin-tls-cert cert.pem --admin-tls-key key.pem`; clients trust a private CA with `--cacert` or
@@ -626,3 +709,79 @@ shared-database visibility/atomicity/operations, a locked native wheel, ASGI app
 API, and (when Kitsune and Pyloquent are installed, as in the CI `frameworks` job) a scaffolded Kitsune
 application using Pyloquent models on a shared database and inside kura. Some tests use the
 `HOSHIKO_TEST_FAULTS` environment variable for fault injection; never set it in production.
+
+## Platform console and SDK extensions
+
+The console includes compact settings with modal editors, variables and write-only secrets,
+HTTP metrics, a request playground, storage and queue browsers, cache inspection, Kura RPC,
+scoped API tokens and team permissions, isolated previews, and durable workflow run inspection.
+The Code editor groups source into a collapsible directory tree and preserves unsaved buffers while switching files.
+Release Manager adds named frozen builds, change review, readiness checks, promotion and guarded rollback.
+Configuration is edited through Settings and exported
+with **Download hoshi.toml**. Use `hoshiko config diff` and `hoshiko config pull` to synchronize
+local configuration after dashboard changes.
+
+See [Platform API and SDK guide](docs/PLATFORM_API.md) for endpoint contracts, capability grants,
+static assets, response caching, explicit RPC, workflow semantics, limits, and examples.
+
+
+### Built-in documentation and security showcase
+
+Open **Documentation** in the platform sidebar, or visit the admin listener’s `/docs/` path, for the
+45-guide website with search, code examples, light/dark themes, and mobile navigation. It ships
+inside the Hoshiko package and does not require deploying a documentation application. Start with
+**Developer console guide**, **Release Manager**, and **Resource explorers** for the dashboard workflows.
+See [Documentation website](docs/WEBSITE.md) for the guide index and update workflow.
+
+[Watchtower](examples/watchtower/README.md) is a complete security web app that demonstrates the
+runtime through simulated incidents, evidence, signed receipts, live connections, and interactive
+lab controls. Its deployment script provisions isolated previews and an app-scoped reader token.
+
+### Workspace resources and explorers
+
+Open **Resources** in the console sidebar for independent **Databases**, **Buckets**, **KV stores**,
+ and **Queues**. These resources retain their identity and data across deployments and binding
+changes. Each resource has an explorer, application bindings, and access grants. Database explorers
+include a table browser and SQL console; bucket explorers provide binary upload/download and
+metadata; KV explorers provide values, metadata and TTL; queue explorers show messages, leases,
+attempts, and provenance-checked replay. Forms use keyboard-accessible modal dialogs.
+
+Create a resource, then attach one or more applications from its **Bindings** tab. The local binding
+name becomes `env.DB`, `env.FILES`, etc. Read-only database grants are enforced by SQLite's
+authorizer, including CTE writes and PRAGMA assignments. Applications sharing a database use one
+service/locator, while one designated application owns schema migrations. New attachments by
+members require explicit resource attachment and application grants. Resources are also available
+through `hoshiko resources` and the catalog/explorer APIs documented in [PLATFORM_API.md](docs/PLATFORM_API.md).
+
+Legacy storage is adopted without moving data: existing per-application databases stay separate;
+existing global bucket/store/queue names retain their datasets. Removing a binding retains data.
+Retiring an unbound resource removes its active identity and retains physical data for recovery.
+The platform's own account database is excluded from resource explorers.
+
+
+The current local Docker rollout, migrated state, URLs, and management commands are documented
+in [DOCKER_STACK.md](docs/DOCKER_STACK.md).
+
+
+### Developer workspace
+
+Each application now has a **Developer** tab with MCP connection setup, typed client/binding
+exports, disposable fixture tests, resource snapshots, request traces, an error inbox, Git/CI
+history and environment promotion. Databases and buckets also expose a **Snapshots** explorer tab,
+including for resources without application bindings.
+
+```sh
+hoshiko mcp --remote http://127.0.0.1:8788  # HOSHIKO_TOKEN; read-only by default
+hoshiko tooling bindings --project ./app --output hoshiko_env.pyi
+hoshiko test ./app  # hoshiko.test.json, fresh disposable state
+hoshiko ci list --app my-app --data-dir .hoshiko
+hoshiko traces list --app my-app --data-dir .hoshiko
+```
+
+The reserved console is itself a Hoshiko ASGI application; privileged management operations
+remain in the supervisor and are shared by console, CLI, bearer API, generated clients and MCP.
+The built-in **Platform architecture** guide explains the process and storage boundaries.
+GitHub delivery requires connecting a repository and configuring a reachable HTTPS admin URL
+and scoped CI token. A branch delivery builds a release candidate; production activation still
+uses verification and promotion. Environment promotion reuses verified source and its dependency
+environment while retaining target-specific configuration, resource bindings and stored secrets.

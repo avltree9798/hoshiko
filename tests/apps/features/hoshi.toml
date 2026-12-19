@@ -39,3 +39,8 @@ namespace_id = "timers-v1"
 [databases.store]
 database_id = "store-v1"
 migrations = "migrations/store"
+
+[[ratelimits]]
+binding = "LIMITER"
+namespace_id = "features-api"
+simple = { limit = 2, period = 60 }

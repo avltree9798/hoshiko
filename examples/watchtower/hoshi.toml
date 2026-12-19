@@ -1,0 +1,72 @@
+# Exported from Hoshiko. Secret values are managed separately.
+name = "watchtower"
+entrypoint = "app:fetch"
+python = "3.13"
+interface = "fetch"
+routes = []
+
+[workflows]
+
+[workflows.TRIAGE]
+class = "app:Triage"
+
+[vars]
+BRAND = "Watchtower"
+REGION = "Local security lab"
+DOCS_URL = "http://127.0.0.1:8788/docs/"
+CONSOLE_URL = "http://127.0.0.1:8788"
+PREVIEW_URL = "http://watchtower--review.localhost:8787"
+
+[triggers]
+crons = ["* * * * *"]
+
+[queues]
+
+[[queues.producers]]
+binding = "OUTBOX"
+queue = "watchtower-outbox"
+
+[[queues.consumers]]
+queue = "watchtower-outbox"
+max_batch_size = 5
+max_batch_timeout = 0.1
+max_retries = 2
+retry_delay = 1.0
+dead_letter_queue = "watchtower-unresolved"
+
+[assets]
+directory = "public"
+binding = "ASSETS"
+worker_first = true
+
+[[ratelimits]]
+binding = "LIMITER"
+namespace_id = "watchtower-submit-v1"
+
+[ratelimits.simple]
+limit = 12
+period = 60
+
+[databases]
+
+[databases.DB]
+database_id = "watchtower-ledger-v1"
+migrations = "migrations"
+
+[kura]
+
+[kura.LEDGER]
+class = "app:IncidentLedger"
+namespace_id = "watchtower-fleet-v1"
+
+[[stores]]
+binding = "STATE"
+id = "watchtower-state-v1"
+
+[[buckets]]
+binding = "EVIDENCE"
+bucket = "watchtower-reports-v1"
+
+[[links]]
+binding = "INTEL"
+hoshi = "watchtower-intel"

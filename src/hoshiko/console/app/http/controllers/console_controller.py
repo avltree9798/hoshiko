@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
-from kitsune.helpers import response, view
+from kitsune.helpers import response, view, request as current_request
 
 from app.http.controllers.controller import Controller
 from app.services import hoshiko
 from app.services.hoshiko import ServerError
 
 
-async def op(name: str, body: bytes = b"", **fields):
+async def op(operation: str, body: bytes = b"", **fields):
     try:
-        return await hoshiko.call(name, body, **fields)
+        request=current_request()
+        if request is not None:
+            user=await request.user()
+            if user is not None: fields['_principal']=f"{'owner' if user.is_owner else 'user'}:{user.id}"
+        return await hoshiko.call(operation, body, **fields)
     except ServerError as exc:
-        return response({"error": str(exc)}, 400)
+        return response({"error": str(exc)}, 403 if str(exc).startswith("permission denied") else 400)
 
 
 def _text(value, limit: int = 4096) -> str | None:
@@ -49,6 +53,33 @@ class ConsoleController(Controller):
 
     async def trigger(self, request):
         return await op("trigger_scheduled", app=_text(request.input("app")), cron=_text(request.input("cron")))
+
+    async def platform(self, request, feature: str):
+        operations = {"developer":"developer_manage","releases":"release_manage","catalog":"catalog_manage", "explorer":"resource_explore", "resources":"resource_manage", "queues":"queue_manage", "playground":"playground_request", "rpc":"rpc_manage", "cache":"cache_manage", "access":"access_manage", "previews":"preview_manage", "workflows":"workflow_manage"}
+        operation = operations.get(feature)
+        if operation is None:
+            return response({"error":"unknown platform feature"}, 404)
+        fields = request.input("payload")
+        if not isinstance(fields,dict):
+            return response({"error":"payload must be an object"},400)
+        if any(key in fields for key in ('op','t','_principal','operation','by')):
+            return response({'error':'reserved request field'},400)
+        return await op(operation, **fields)
+
+    async def metrics(self, request):
+        raw = request.query("version")
+        if raw is not None and (not isinstance(raw, str) or not raw.isdigit() or int(raw) < 1):
+            return response({"error": "version must be a positive integer"}, 400)
+        return await op("metrics_get", app=_text(request.query("app")), window=_text(request.query("window")) or "24h",
+                        version=int(raw) if raw is not None else None)
+
+    async def configuration(self, request):
+        return await op("configuration_get", app=_text(request.query("app")))
+
+    async def deploy_configuration(self, request):
+        user = await request.user()
+        return await op("configuration_deploy", app=_text(request.input("app")), version=request.input("version"),
+                        configuration=request.input("configuration"), by=user.email)
 
     # -- code editor -------------------------------------------------------------------------------------
     async def workspace(self, request):
